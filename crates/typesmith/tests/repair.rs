@@ -10,7 +10,7 @@ fn git(root: &Path, args: &[&str]) -> Vec<u8> {
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
-            "user.name=TypeSmith test",
+            "user.name=Typesmith test",
             "-c",
             "user.email=test@example.invalid",
             "-c",
@@ -52,8 +52,20 @@ fn repairs_a_crlf_checkout_without_losing_local_bytes() {
     let path = root.join("new consumer.ts");
     let text =
         "const emoji = '🦀'; import { read } from './old';\nexport const result = emoji + read;";
+    let peer_path = root.join("second consumer.ts");
     fs::write(&path, text).unwrap();
-    commit(root, "add a consumer at the old path");
+    fs::write(&peer_path, text).unwrap();
+    let line_forms = [
+        ("bom.ts", "\u{feff}"),
+        ("carriage-return.ts", "export {};\r"),
+        ("line-separator.ts", "export {};\u{2028}"),
+        ("paragraph-separator.ts", "export {};\u{2029}"),
+    ];
+    let import = "import { read } from './old'; export { read };";
+    for (file, prefix) in line_forms {
+        fs::write(root.join(file), format!("{prefix}{import}")).unwrap();
+    }
+    commit(root, "add consumers at the old path");
     git(root, &["switch", "-q", "migration"]);
     git(
         root,
@@ -81,14 +93,20 @@ fn repairs_a_crlf_checkout_without_losing_local_bytes() {
 
     options.write = true;
     let with_edit = format!("{checkout}\r\n// local edit");
-    fs::write(&path, &with_edit).unwrap();
+    fs::write(&peer_path, &with_edit).unwrap();
     assert!(matches!(
         repair(&options).unwrap(),
         RepairOutcome::Unresolved { .. }
     ));
-    assert_eq!(fs::read(&path).unwrap(), with_edit.as_bytes());
+    assert_eq!(fs::read(&peer_path).unwrap(), with_edit.as_bytes());
+    assert_eq!(fs::read(&path).unwrap(), checkout.as_bytes());
 
-    fs::write(&path, &checkout).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    fs::write(&peer_path, &checkout).unwrap();
     assert!(matches!(
         repair(&options).unwrap(),
         RepairOutcome::Repaired { .. }
@@ -97,5 +115,25 @@ fn repairs_a_crlf_checkout_without_losing_local_bytes() {
         fs::read(&path).unwrap(),
         checkout.replace("./old", "./new").as_bytes()
     );
+    assert_eq!(
+        fs::read(&peer_path).unwrap(),
+        checkout.replace("./old", "./new").as_bytes()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+    }
+    for (file, prefix) in line_forms {
+        let expected = format!("{prefix}{}", import.replace("./old", "./new"));
+        assert_eq!(
+            fs::read(root.join(file)).unwrap(),
+            expected.as_bytes(),
+            "{file}"
+        );
+    }
     assert!(matches!(repair(&options).unwrap(), RepairOutcome::Clean));
 }

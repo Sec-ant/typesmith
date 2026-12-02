@@ -44,4 +44,5 @@ jobs:
         with:
           node-version-file: .node-version
       - *setup-just
-      - run: just replay
+      - name: Replay historical shapes and check TypeScript coverage
+        run: just _compiler-suite all

@@ -1,6 +1,6 @@
 [package]
 name = "typesmith-architecture"
-description = "Check the source dependencies of the TypeSmith workspace"
+description = "Check the source dependencies of the Typesmith workspace"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

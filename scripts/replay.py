@@ -5,6 +5,8 @@ import argparse
 from collections import Counter
 from dataclasses import dataclass
 import json
+import os
+import sys
 from pathlib import Path
 import re
 import shutil
@@ -65,6 +67,11 @@ def migrations():
     base = {**common, "providers/old.ts": provider, witness: old}
     left = {"providers/old.ts": None, "providers/new.ts": provider, witness: new}
     right = {consumer: old}
+    # Git paths are bytes on Unix. An unrelated file can mention the module name.
+    if sys.platform.startswith("linux"):
+        note = os.fsdecode(b"notes-\xff.md")
+        base[note] = "'@demo/old'\n"
+        left[note] = "'@demo/new'\n"
     yield "package migration", Case(base, left, right, 2307, {consumer: new})
 
     large_base = dict(base)
@@ -77,7 +84,8 @@ def migrations():
 
     yield "package boundary", Case({**base, "apps/work/package.json": '{}\n',
                                     "apps/new/package.json": '{}\n'}, left, right, 2307, {})
-    yield "two destinations", Case({**base, "apps/work/second.ts": old},
+    yield "two destinations", Case({**base, "apps/work/second.ts": old,
+                                     ".gitattributes": "apps/work/second.ts -diff\n"},
                                     {**left, "providers/alt.ts": provider,
                                      "apps/work/second.ts": reference("@demo/alt")}, right, 2307, {})
 
@@ -109,7 +117,7 @@ def check(root, compiler, codes):
 
 def history(root, case, compilers):
     git(root, "init", "-q", "-b", "base")
-    git(root, "config", "user.name", "TypeSmith replay")
+    git(root, "config", "user.name", "Typesmith replay")
     git(root, "config", "user.email", "replay@example.invalid")
     write(root, case.base)
     commit(root, "common ancestor")
@@ -125,9 +133,28 @@ def history(root, case, compilers):
         check(root, compiler, [case.code])
 
 
-def replay(root, case, args):
+def check_changed_config(root, repair):
+    config = root / "tsconfig.json"
+    original = config.read_bytes()
+    changed = json.loads(original)
+    changed["compilerOptions"]["paths"]["@demo/new"] = ["./providers/other.ts"]
+    alternative = root / "providers" / "other.ts"
+    alternative.write_text("export const label = 'unrelated'; export const read = () => label;\n")
+    config.write_text(json.dumps(changed))
+    result = command(root, *repair, "--write", "--json", expected=1)
+    if json.loads(result.stdout)["status"] != "unresolved":
+        raise RuntimeError("An uncommitted resolution change was accepted")
+    config.write_bytes(original)
+    alternative.unlink()
+    if git(root, "status", "--porcelain"):
+        raise RuntimeError("Refusing a dirty config changed the consumer")
+
+
+def replay(root, name, case, args):
     history(root, case, set((args.checker, args.tsc)))
     repair = [args.typesmith, "repair", "--project", "tsconfig.json", "--checker", args.checker]
+    if name == "package migration":
+        check_changed_config(root, repair)
     check_times = []
     preview_times = []
     for _ in range(args.runs):
@@ -177,7 +204,7 @@ def main():
         parser.error("--runs must be positive")
     for name, case in migrations():
         with tempfile.TemporaryDirectory(prefix="typesmith-replay-") as tmp:
-            check_time, preview_time = replay(Path(tmp), case, args)
+            check_time, preview_time = replay(Path(tmp), name, case, args)
         print(f"{name:22} TS{case.code}  {'repaired' if case.fix else 'unresolved':10}  check {check_time * 1000:.1f} ms  preview {preview_time * 1000:.1f} ms",
               flush=True)
 

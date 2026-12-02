@@ -1,23 +1,27 @@
 //! Mirror a worktree for checker replay, including its installed dependency graph.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Component, Path, PathBuf};
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::TempDir;
+
+use super::patch;
 
 pub(super) fn copy_tree(root: &Path) -> Result<TempDir, String> {
     let root = root
         .canonicalize()
         .map_err(|error| format!("resolve {}: {error}", root.display()))?;
-    let scratch = tempfile::tempdir().map_err(|error| format!("create preview: {error}"))?;
+    let scratch = super::scratch(&root)?;
     let destination = scratch
         .path()
         .canonicalize()
         .map_err(|error| format!("resolve preview: {error}"))?;
-    if destination.starts_with(&root) {
-        return Err("the preview directory is inside the worktree; set the system temporary directory outside it".into());
-    }
-    let mut pending = vec![(PathBuf::new(), false)];
+    mirror(&root, &destination, Path::new(""), false)?;
+    Ok(scratch)
+}
+
+fn mirror(root: &Path, destination: &Path, start: &Path, dependencies: bool) -> Result<(), String> {
+    let mut pending = vec![(start.to_owned(), dependencies)];
     while let Some((relative, in_dependencies)) = pending.pop() {
         let directory = root.join(&relative);
         for entry in fs::read_dir(&directory).map_err(|error| at(&directory, error))? {
@@ -31,13 +35,22 @@ pub(super) fn copy_tree(root: &Path) -> Result<TempDir, String> {
             let copy = destination.join(&relative);
             let kind = entry.file_type().map_err(|error| at(&source, error))?;
             let result = if kind.is_symlink() {
-                copy_link(&source, &copy, &root, &destination)
+                copy_link(&source, &copy, root, destination)
             } else if kind.is_dir() {
                 pending.push((relative, in_dependencies || name == "node_modules"));
                 fs::create_dir(&copy)
             } else if kind.is_file() {
-                if in_dependencies && fs::hard_link(&source, &copy).is_ok() {
-                    continue;
+                if in_dependencies {
+                    match fs::hard_link(&source, &copy) {
+                        Ok(()) => continue,
+                        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                            return Err(format!(
+                                "{} and the preview use different filesystems; use a checkout and temporary directory on the dependency volume",
+                                source.display()
+                            ));
+                        }
+                        Err(_) => {}
+                    }
                 }
                 fs::copy(&source, &copy).map(|_| ())
             } else {
@@ -46,7 +59,50 @@ pub(super) fn copy_tree(root: &Path) -> Result<TempDir, String> {
             result.map_err(|error| at(&source, error))?;
         }
     }
-    Ok(scratch)
+    Ok(())
+}
+
+/// Find installation roots corresponding to directories in the actual Git candidate.
+pub(super) fn installations(source: &Path, destination: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut dirs = Vec::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(path) = pending.pop() {
+        let node_modules = path.join("node_modules");
+        if source.join(&node_modules).is_dir()
+            && !destination
+                .join(&node_modules)
+                .try_exists()
+                .map_err(|e| at(&node_modules, e))?
+        {
+            dirs.push(node_modules);
+        }
+        for entry in fs::read_dir(destination.join(&path)).map_err(|e| at(&path, e))? {
+            let entry = entry.map_err(|e| at(&path, e))?;
+            if entry.file_name() != ".git"
+                && entry.file_name() != "node_modules"
+                && entry.file_type().map_err(|e| at(&path, e))?.is_dir()
+            {
+                pending.push(path.join(entry.file_name()));
+            }
+        }
+    }
+    Ok(dirs)
+}
+
+pub(super) fn install(source: &Path, destination: &Path, path: &Path) -> Result<(), String> {
+    let source_path = source.join(path);
+    if fs::symlink_metadata(&source_path)
+        .map_err(|e| at(&source_path, e))?
+        .is_symlink()
+    {
+        return Err(format!(
+            "cannot transplant symlinked installation root {}",
+            path.display()
+        ));
+    }
+    let copy = destination.join(path);
+    fs::create_dir(&copy).map_err(|e| at(&copy, e))?;
+    mirror(source, destination, path, true)
 }
 
 fn at(path: &Path, error: io::Error) -> String {
@@ -91,38 +147,14 @@ fn copy_link(source: &Path, copy: &Path, root: &Path, destination: &Path) -> io:
 
 /// Replace one ordinary file using a fresh inode in its own directory.
 pub(super) fn replace(root: &Path, path: &Path, content: &str) -> Result<(), String> {
-    let mut file = root.to_owned();
-    for component in path.components() {
-        let Component::Normal(name) = component else {
-            return Err(format!(
-                "expected a worktree-relative path: {}",
-                path.display()
-            ));
-        };
-        file.push(name);
-        if fs::symlink_metadata(&file)
-            .map_err(|error| format!("inspect {}: {error}", file.display()))?
-            .is_symlink()
-        {
-            return Err(format!(
-                "refusing to edit through symlink {}",
-                file.display()
-            ));
-        }
-    }
-    let metadata =
-        fs::metadata(&file).map_err(|error| format!("inspect {}: {error}", file.display()))?;
-    if !metadata.is_file() {
-        return Err(format!("expected a regular file: {}", file.display()));
-    }
+    let root = root.canonicalize().map_err(|error| error.to_string())?;
+    let path = patch::checked_path(&root, path)?;
     let write = || -> io::Result<()> {
-        let mut temp = NamedTempFile::new_in(file.parent().expect("worktree file has a parent"))?;
-        temp.write_all(content.as_bytes())?;
-        temp.as_file().set_permissions(metadata.permissions())?;
-        temp.persist(&file)?;
+        let permissions = fs::metadata(&path)?.permissions();
+        patch::stage(&path, content, permissions)?.persist(&path)?;
         Ok(())
     };
-    write().map_err(|error| format!("replace {}: {error}", file.display()))
+    write().map_err(|error| format!("replace {}: {error}", path.display()))
 }
 
 #[cfg(all(test, unix))]

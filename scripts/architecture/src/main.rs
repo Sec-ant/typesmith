@@ -1,4 +1,4 @@
-//! Verify the TypeSmith product layers and report the edges used by the code.
+//! Verify the Typesmith product layers and report the edges used by the code.
 mod references;
 
 use std::{
@@ -15,8 +15,9 @@ fn rank(layer: &str) -> Option<u8> {
         "model" => Some(0),
         "git" | "checker" | "rewrite" => Some(1),
         "recovery" => Some(2),
-        "ops" => Some(3),
-        "cli" => Some(4),
+        "engine" => Some(3),
+        "ops" => Some(4),
+        "cli" => Some(5),
         _ => None,
     }
 }

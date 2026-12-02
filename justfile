@@ -49,8 +49,14 @@ package:
     "$scratch/typesmith" --version
 
 # Replay clean Git merges against pinned TSRS and official TypeScript.
+replay runs="1": (_compiler-suite "replay" runs)
+
+# Exercise TypeScript contracts and configurations on independent two-parent histories.
+coverage: (_compiler-suite "coverage")
+
+[private]
 [positional-arguments]
-replay runs="1":
+_compiler-suite suite runs="1":
     #!/bin/sh
     set -eu
     cargo build --release --locked -p typesmith-cli
@@ -59,8 +65,21 @@ replay runs="1":
     if [ -z "${TSRS_BIN:-}" ] || [ -z "${TSC_BIN:-}" ]; then
         npm install --prefix "$tools" --registry=https://registry.npmjs.org --no-audit --no-fund --ignore-scripts tsrs@7.1.0-beta.tsrs8 typescript@5.9.3
     fi
-    TSRS_BIN="${TSRS_BIN:-$tools/node_modules/.bin/tsrs}" cargo test --locked -p es-typesmith --test repair -- --ignored
-    python3 scripts/replay.py --typesmith "${CARGO_TARGET_DIR:-target}/release/typesmith" --checker "${TSRS_BIN:-$tools/node_modules/.bin/tsrs}" --tsc "${TSC_BIN:-$tools/node_modules/.bin/tsc}" --runs "$1"
+    checker="${TSRS_BIN:-$tools/node_modules/.bin/tsrs}"
+    oracle="${TSC_BIN:-$tools/node_modules/.bin/tsc}"
+    case "$1" in
+        replay|coverage|all) suite="$1" ;;
+        *) echo "unknown compiler suite: $1" >&2; exit 2 ;;
+    esac
+    runs="$2"
+    set -- --typesmith "${CARGO_TARGET_DIR:-target}/release/typesmith" --checker "$checker" --tsc "$oracle"
+    if [ "$suite" = replay ] || [ "$suite" = all ]; then
+        TSRS_BIN="$checker" cargo test --locked -p es-typesmith -p typesmith-cli --all-targets -- --ignored
+        python3 -B scripts/replay.py "$@" --runs "$runs"
+    fi
+    if [ "$suite" = coverage ] || [ "$suite" = all ]; then
+        python3 -B scripts/coverage.py "$@"
+    fi
 
 # Repeat the same end-to-end workload five times.
 bench: (replay "5")

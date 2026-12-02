@@ -1,4 +1,7 @@
 //! Attribute a broken import to one parent and a matching migration to the other.
+mod policy;
+
+use policy::PolicyChanges;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -12,17 +15,29 @@ use crate::{
 pub(super) struct History<'a> {
     repo: &'a Repository,
     base: String,
+    policies: [Option<PolicyChanges>; 2],
+    project: PathBuf,
+    roots: &'a BTreeSet<PathBuf>,
     parents: [String; 2],
     parsed: BTreeMap<String, BTreeMap<PathBuf, Vec<Import>>>,
-    changes: BTreeMap<(usize, PathBuf, String), Vec<PathBuf>>,
+    changes: BTreeMap<(usize, PathBuf), Vec<PathBuf>>,
 }
 
 impl<'a> History<'a> {
-    pub(super) fn new(repo: &'a Repository, base: String, parents: [String; 2]) -> Self {
+    pub(super) fn new(
+        repo: &'a Repository,
+        base: String,
+        parents: [String; 2],
+        project: &Path,
+        roots: &'a BTreeSet<PathBuf>,
+    ) -> Self {
         Self {
             repo,
             base,
             parents,
+            policies: [None, None],
+            project: project.to_owned(),
+            roots,
             parsed: BTreeMap::new(),
             changes: BTreeMap::new(),
         }
@@ -72,18 +87,26 @@ impl<'a> History<'a> {
         };
         let directory = path.parent().expect("relative source file");
         let context = ResolutionScope::new(&self.repo.root, directory);
+        let mode = module_mode(path);
+        if self.policies[migrating].is_none() {
+            self.policies[migrating] = Some(PolicyChanges::read(
+                self.repo,
+                &parents[migrating],
+                &self.project,
+            )?);
+        }
         let scope = if relative(&broken.module) {
             directory
         } else {
             context.package.as_path()
         };
-        let key = (migrating, scope.to_owned(), broken.module.clone());
+        let key = (migrating, scope.to_owned());
         let paths = if let Some(paths) = self.changes.get(&key) {
             paths.clone()
         } else {
             let paths = self
                 .repo
-                .witnesses(&base, &parents[migrating], scope, &broken.module)?;
+                .modified_files(&base, &parents[migrating], scope)?;
             self.changes.insert(key, paths.clone());
             paths
         };
@@ -94,18 +117,30 @@ impl<'a> History<'a> {
                 let Some(dir) = witness.parent() else {
                     return false;
                 };
-                matches!(
-                    witness.extension().and_then(|e| e.to_str()),
-                    Some("ts" | "tsx" | "mts" | "cts")
-                ) && if relative(&broken.module) {
-                    dir == directory
-                } else {
-                    ResolutionScope::new(&self.repo.root, dir) == context
-                }
+                self.roots.contains(*witness)
+                    && module_mode(witness) == mode
+                    && matches!(
+                        witness.extension().and_then(|e| e.to_str()),
+                        Some("ts" | "tsx" | "mts" | "cts")
+                    )
+                    && if relative(&broken.module) {
+                        dir == directory
+                    } else {
+                        ResolutionScope::new(&self.repo.root, dir) == context
+                    }
+            })
+            .collect();
+        self.prefetch(&base, &eligible)?;
+        let eligible: Vec<_> = eligible
+            .into_iter()
+            .filter(|path| {
+                self.parsed[&base][*path]
+                    .iter()
+                    .any(|old| old.module == broken.module && old.supplies(broken))
             })
             .collect();
         let head = self.repo.head.clone();
-        for revision in [&base, &parents[migrating], &head] {
+        for revision in [&parents[migrating], &head] {
             self.prefetch(revision, &eligible)?;
         }
         let mut destinations = BTreeSet::new();
@@ -139,8 +174,21 @@ impl<'a> History<'a> {
                 return Ok(None);
             }
         }
-        Ok(destinations.pop_first())
+        Ok(destinations.pop_first().filter(|destination| {
+            self.policies[migrating]
+                .as_ref()
+                .expect("read donor policy")
+                .compatible(directory, &broken.module, destination)
+        }))
     }
+}
+
+// An explicit ESM or CommonJS extension fixes the resolution mode. Ordinary
+// .ts and .tsx imports share the surrounding package context checked below.
+fn module_mode(path: &Path) -> Option<&str> {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| matches!(*ext, "mts" | "cts"))
 }
 
 fn relative(module: &str) -> bool {

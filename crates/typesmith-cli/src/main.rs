@@ -1,15 +1,19 @@
-//! Command-line entry point for repairing TypeScript merge regressions.
+//! Command-line entry point for TypeScript merge and repair workflows.
+
+mod output;
 
 use std::{path::PathBuf, process::ExitCode};
 
 use clap::{Args, Parser, Subcommand};
-use typesmith::{RepairOptions, RepairOutcome, repair};
+use typesmith::{
+    MergeOptions, MergeOutcome, RepairOptions, ValidateOptions, merge, repair, validate,
+};
 
 #[derive(Parser)]
 #[command(
     name = "typesmith",
     version,
-    about = "Repair TypeScript regressions after a Git merge"
+    about = "Check and repair TypeScript Git merges"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -18,92 +22,165 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check a project and report its compiler diagnostics.
+    Validate(ProjectArgs),
     /// Diagnose a committed merge and preview a verified repair.
-    Repair(RepairArgs),
+    Repair {
+        /// Revision to inspect. It must name the checked-out commit.
+        #[arg(value_name = "REF", default_value = "HEAD")]
+        revision: String,
+        /// Apply the verified repair to the working tree.
+        #[arg(short, long, group = "mode")]
+        write: bool,
+        #[command(flatten)]
+        options: RepairArgs,
+    },
+    /// Merge two revisions in isolation and type-check the resulting project.
+    Merge {
+        /// Revision to merge into ours.
+        #[arg(value_name = "THEIRS")]
+        theirs: String,
+        /// Our side of the merge.
+        #[arg(long, value_name = "REF", default_value = "HEAD")]
+        ours: String,
+        /// Store the verified tree in Git and print its object ID.
+        #[arg(long, group = "mode")]
+        write_tree: bool,
+        #[command(flatten)]
+        options: RepairArgs,
+    },
 }
 
 #[derive(Args)]
-struct RepairArgs {
-    /// Revision to inspect. It must name the checked-out commit.
-    #[arg(value_name = "REF", default_value = "HEAD")]
-    revision: String,
-
+struct ProjectArgs {
     /// TypeScript project configuration, relative to the current directory.
     #[arg(short, long, default_value = "tsconfig.json", value_name = "FILE")]
     project: PathBuf,
-
     /// TSRS executable on PATH, or an explicit executable path.
     #[arg(long, default_value = "tsrs", value_name = "EXE")]
     checker: PathBuf,
-
-    /// Print a unified diff (the default).
-    #[arg(long, group = "mode")]
-    diff: bool,
-
-    /// Exit 1 when the merge needs a repair.
-    #[arg(long, group = "mode")]
-    check: bool,
-
-    /// Apply the verified repair to the working tree.
-    #[arg(short, long, group = "mode")]
-    write: bool,
-
     /// Print the structured outcome, including compiler diagnostics.
     #[arg(long)]
     json: bool,
 }
 
-fn run(args: &RepairArgs) -> Result<ExitCode, String> {
-    let options = RepairOptions {
-        directory: std::env::current_dir().map_err(|e| e.to_string())?,
-        project: args.project.clone(),
-        revision: args.revision.clone(),
-        checker: args.checker.clone(),
-        write: args.write,
-    };
-    let outcome = repair(&options)?;
-    if args.json {
-        println!(
-            "{}",
-            serde_json::to_string(&outcome).map_err(|e| e.to_string())?
-        );
-    }
-    match outcome {
-        RepairOutcome::Clean => Ok(ExitCode::SUCCESS),
-        RepairOutcome::Repaired { patch, .. } => {
-            if !args.json && !args.write && !args.check {
-                print!("{patch}");
-            }
-            Ok(ExitCode::from(u8::from(args.check)))
+#[derive(Args)]
+struct RepairArgs {
+    #[command(flatten)]
+    input: ProjectArgs,
+    /// Print a unified diff for the proposed repair (the default).
+    #[arg(long, group = "mode")]
+    diff: bool,
+    /// Exit 1 when a repair or conflict resolution is needed.
+    #[arg(long, group = "mode")]
+    check: bool,
+}
+
+impl Command {
+    fn json(&self) -> bool {
+        match self {
+            Self::Repair { options, .. } | Self::Merge { options, .. } => options.input.json,
+            Self::Validate(args) => args.json,
         }
-        RepairOutcome::Unresolved {
-            reason,
-            diagnostics,
-        } => {
-            if !args.json {
-                eprintln!("{reason}");
-                for diagnostic in diagnostics {
-                    if let Some(path) = diagnostic.file {
-                        eprint!("{}", path.display());
-                        if let (Some(line), Some(column)) = (diagnostic.line, diagnostic.column) {
-                            eprint!("({line},{column})");
+    }
+
+    fn run(&self) -> Result<ExitCode, String> {
+        let directory = std::env::current_dir().map_err(|e| e.to_string())?;
+        match self {
+            Self::Validate(args) => {
+                let outcome = validate(&ValidateOptions {
+                    directory,
+                    project: args.project.clone(),
+                    checker: args.checker.clone(),
+                })?;
+                output::validation(&outcome, args.json)
+            }
+            Self::Repair {
+                revision,
+                write,
+                options,
+            } => {
+                let outcome = repair(&RepairOptions {
+                    directory,
+                    project: options.input.project.clone(),
+                    revision: revision.clone(),
+                    checker: options.input.checker.clone(),
+                    write: *write,
+                })?;
+                if options.input.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&outcome).map_err(|e| e.to_string())?
+                    );
+                }
+                Ok(output::repair(
+                    &outcome,
+                    options.check,
+                    options.input.json,
+                    *write,
+                ))
+            }
+            Self::Merge {
+                ours,
+                theirs,
+                write_tree,
+                options,
+            } => {
+                let outcome = merge(&MergeOptions {
+                    directory,
+                    project: options.input.project.clone(),
+                    checker: options.input.checker.clone(),
+                    ours: ours.clone(),
+                    theirs: theirs.clone(),
+                    write_tree: *write_tree,
+                })?;
+                if options.input.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&outcome).map_err(|e| e.to_string())?
+                    );
+                }
+                match &outcome {
+                    MergeOutcome::Checked { result, tree } => {
+                        if !options.input.json
+                            && let Some(tree) = tree
+                        {
+                            println!("{tree}");
                         }
-                        eprint!(": ");
+                        Ok(output::repair(
+                            result,
+                            options.check,
+                            options.input.json,
+                            *write_tree,
+                        ))
                     }
-                    eprintln!("TS{}: {}", diagnostic.code, diagnostic.message);
+                    MergeOutcome::Conflicted { paths } => {
+                        if !options.input.json {
+                            eprintln!("Git merge conflicts:");
+                            for path in paths {
+                                eprintln!("{}", path.display());
+                            }
+                        }
+                        Ok(ExitCode::FAILURE)
+                    }
+                    MergeOutcome::Incompatible { reason } => {
+                        if !options.input.json {
+                            eprintln!("{reason}");
+                        }
+                        Ok(ExitCode::FAILURE)
+                    }
                 }
             }
-            Ok(ExitCode::FAILURE)
         }
     }
 }
 
 fn main() -> ExitCode {
-    let Command::Repair(args) = Cli::parse().command;
-    match run(&args) {
+    let command = Cli::parse().command;
+    match command.run() {
         Ok(code) => code,
         Err(message) => {
-            if args.json {
+            if command.json() {
                 eprintln!(
                     "{}",
                     serde_json::json!({"status": "error", "message": message})

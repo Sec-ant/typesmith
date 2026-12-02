@@ -1,3 +1,5 @@
+mod properties;
+
 use std::{collections::BTreeSet, ops::Range, path::Path};
 
 use oxc_allocator::Allocator;
@@ -56,12 +58,20 @@ impl Import {
 }
 
 fn byte_offset(source: &str, line: usize, column: usize) -> Option<usize> {
-    let mut lines = source.split_inclusive('\n');
-    let mut start = 0;
+    // The checker strips a leading BOM. Its line map counts each ECMAScript
+    // line terminator, combining CRLF into one break; parser spans keep raw bytes.
+    let breaks = ['\r', '\n', '\u{2028}', '\u{2029}'];
+    let mut rest = source.strip_prefix('\u{feff}').unwrap_or(source);
     for _ in 0..line.checked_sub(1)? {
-        start += lines.next()?.len();
+        let at_break = &rest[rest.find(breaks)?..];
+        rest = if let Some(next) = at_break.strip_prefix("\r\n") {
+            next
+        } else {
+            &at_break[at_break.chars().next()?.len_utf8()..]
+        };
     }
-    let text = lines.next()?;
+    let start = source.len() - rest.len();
+    let text = rest.split(breaks).next()?;
     let mut units = column.checked_sub(1)?;
     for (pos, ch) in text.char_indices() {
         if units == 0 {
@@ -125,6 +135,30 @@ pub(super) fn imports(path: &Path, source: &str) -> Vec<Import> {
                 literal,
                 names,
             })
+        })
+        .collect()
+}
+
+/// Map each TS1117 location to its independently removable syntax range.
+pub(super) fn duplicate_edits(
+    path: &Path,
+    source: &str,
+    errors: &[&Diagnostic],
+    parents: [&str; 2],
+) -> Option<Vec<Range<usize>>> {
+    let current = properties::inspect(path, source)?;
+    let left = properties::inspect(path, parents[0])?;
+    let right = properties::inspect(path, parents[1])?;
+    errors
+        .iter()
+        .filter(|error| error.code == 1117)
+        .map(|error| {
+            let pos = byte_offset(source, error.line?, error.column?)?;
+            let edit = current.edits.iter().find(|p| p.key.contains(&pos))?;
+            [&left, &right]
+                .iter()
+                .all(|p| p.names.contains(&edit.name) && !p.duplicates.contains(&edit.name))
+                .then(|| edit.removal.clone())
         })
         .collect()
 }

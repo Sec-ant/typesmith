@@ -1,5 +1,8 @@
 //! Read merge history and apply verified patches using Git's public plumbing.
 
+mod candidate;
+pub(super) use candidate::GitMerge;
+
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
@@ -22,8 +25,24 @@ fn checked(output: Output) -> Result<Vec<u8>, String> {
 
 fn command(root: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.current_dir(root)
-        .args(["--no-optional-locks", "--literal-pathspecs"]);
+    for key in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_PREFIX",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_SHALLOW_FILE",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.current_dir(root).args([
+        "--no-lazy-fetch",
+        "--no-optional-locks",
+        "--literal-pathspecs",
+    ]);
     cmd
 }
 
@@ -37,6 +56,27 @@ fn line(cmd: &mut Command) -> Result<String, String> {
         .map_err(|e| format!("non-UTF-8 Git output: {e}"))
 }
 
+fn git_path(bytes: &[u8]) -> Result<&Path, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(Path::new(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes)
+            .map(Path::new)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn directory_path(root: &Path, option: &str) -> Result<PathBuf, String> {
+    let bytes = run(command(root).args(["rev-parse", option]))?;
+    let path = git_path(bytes.strip_suffix(b"\n").unwrap_or(&bytes))?;
+    path.canonicalize()
+        .map_err(|e| format!("resolve {}: {e}", path.display()))
+}
+
 fn with_input(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>, String> {
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -45,7 +85,7 @@ fn with_input(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>, String> {
         .spawn()
         .map_err(|error| format!("run git: {error}"))?;
     // Drain stdout while writing: cat-file may return a large first blob before
-    // consuming the remaining IDs, and a patch may exceed a pipe's capacity.
+    // consuming the remaining IDs.
     let mut stdin = child.stdin.take().expect("piped git stdin");
     std::thread::scope(|scope| {
         let writer = scope.spawn(move || stdin.write_all(input));
@@ -68,11 +108,7 @@ pub(super) struct Repository {
 
 impl Repository {
     pub(super) fn open(directory: &Path, revision: &str) -> Result<Self, String> {
-        let root = PathBuf::from(line(
-            command(directory).args(["rev-parse", "--show-toplevel"]),
-        )?)
-        .canonicalize()
-        .map_err(|error| format!("resolve Git root: {error}"))?;
+        let root = directory_path(directory, "--show-toplevel")?;
         let resolve = |rev: &str| {
             line(command(&root).args([
                 "rev-parse",
@@ -88,6 +124,88 @@ impl Repository {
             );
         }
         Ok(Self { root, head })
+    }
+
+    pub(super) fn git_dir(&self) -> Result<PathBuf, String> {
+        directory_path(&self.root, "--absolute-git-dir")
+    }
+
+    pub(super) fn changed_paths(
+        &self,
+        from: &str,
+        to: Option<&str>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let mut cmd = command(&self.root);
+        cmd.args([
+            "diff",
+            "--no-ext-diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            from,
+        ]);
+        if let Some(to) = to {
+            cmd.arg(to);
+        }
+        let bytes = run(cmd.arg("--"))?;
+        bytes
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| git_path(p).map(Path::to_owned))
+            .collect()
+    }
+
+    pub(super) fn untracked_sources(&self) -> Result<std::collections::BTreeSet<PathBuf>, String> {
+        let bytes =
+            run(command(&self.root).args(["ls-files", "--others", "--exclude-standard", "-z"]))?;
+        let mut paths = std::collections::BTreeSet::new();
+        for entry in bytes.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+            let path = git_path(entry)?;
+            if matches!(
+                path.extension().and_then(OsStr::to_str),
+                Some("ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx" | "json")
+            ) && !path
+                .components()
+                .any(|part| part.as_os_str() == "node_modules")
+            {
+                paths.insert(path.to_owned());
+            }
+        }
+        Ok(paths)
+    }
+
+    pub(super) fn dirty_input(&self, project: &Path) -> Result<Option<PathBuf>, String> {
+        for path in self.changed_paths(&self.head, None)? {
+            if path == project
+                || matches!(
+                    path.extension().and_then(OsStr::to_str),
+                    Some(
+                        "ts" | "mts"
+                            | "cts"
+                            | "tsx"
+                            | "js"
+                            | "mjs"
+                            | "cjs"
+                            | "jsx"
+                            | "json"
+                            | "jsonc"
+                    )
+                )
+                || matches!(
+                    path.file_name().and_then(OsStr::to_str),
+                    Some(
+                        "pnpm-lock.yaml"
+                            | "pnpm-workspace.yaml"
+                            | "yarn.lock"
+                            | "bun.lock"
+                            | "bun.lockb"
+                    )
+                )
+            {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn parents(&self) -> Result<Vec<String>, String> {
@@ -148,8 +266,12 @@ impl Repository {
             let mut blobs = Vec::new();
             let mut input = String::new();
             for entry in tree.split(|&b| b == 0).filter(|entry| !entry.is_empty()) {
-                let entry = std::str::from_utf8(entry).map_err(|e| e.to_string())?;
-                let (header, path) = entry.split_once('\t').ok_or("invalid Git tree entry")?;
+                let tab = entry
+                    .iter()
+                    .position(|&byte| byte == b'\t')
+                    .ok_or("invalid Git tree entry")?;
+                let header = std::str::from_utf8(&entry[..tab]).map_err(|e| e.to_string())?;
+                let path = git_path(&entry[tab + 1..])?;
                 let mut fields = header.split_ascii_whitespace();
                 if !matches!(fields.next(), Some("100644" | "100755")) {
                     continue;
@@ -196,21 +318,12 @@ impl Repository {
         Ok(contents)
     }
 
-    pub(super) fn witnesses(
+    pub(super) fn modified_files(
         &self,
         base: &str,
         parent: &str,
         scope: &Path,
-        module: &str,
     ) -> Result<Vec<PathBuf>, String> {
-        let mut pattern = String::from("['\"]");
-        for ch in module.chars() {
-            if ".^$*+?()[]{}|\\".contains(ch) {
-                pattern.push('\\');
-            }
-            pattern.push(ch);
-        }
-        pattern.push_str("['\"]");
         let scope: &OsStr = if scope.as_os_str().is_empty() {
             OsStr::new(".")
         } else {
@@ -225,8 +338,6 @@ impl Repository {
                 "--diff-filter=M",
                 "--name-only",
                 "-z",
-                "-G",
-                &pattern,
                 base,
                 parent,
                 "--",
@@ -236,23 +347,13 @@ impl Repository {
             .split(|&b| b == 0)
             .filter(|p| !p.is_empty())
             .map(|p| {
-                let path = PathBuf::from(
-                    std::str::from_utf8(p).map_err(|_| "non-UTF-8 Git witness path")?,
-                );
+                let path = git_path(p)?.to_owned();
                 if !safe_relative(&path) {
                     return Err("invalid Git path".into());
                 }
                 Ok(path)
             })
             .collect()
-    }
-
-    pub(super) fn apply(&self, patch: &str) -> Result<(), String> {
-        with_input(
-            command(&self.root).args(["apply", "-p1", "--whitespace=nowarn", "-"]),
-            patch.as_bytes(),
-        )?;
-        Ok(())
     }
 }
 

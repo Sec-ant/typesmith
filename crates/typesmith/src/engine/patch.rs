@@ -1,9 +1,12 @@
+use crate::git::safe_relative;
 use similar::TextDiff;
 use std::{
     collections::BTreeMap,
     fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
+use tempfile::{NamedTempFile, TempPath};
 
 pub(super) struct Edit {
     pub(super) original: String,
@@ -51,10 +54,42 @@ pub(super) fn unified(edits: &Edits) -> String {
     patch
 }
 
-pub(super) fn read_source(root: &Path, path: &Path) -> Result<String, String> {
+/// Resolve an existing regular file without following links inside the worktree.
+pub(super) fn checked_path(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    if !safe_relative(path) {
+        return Err(format!(
+            "expected a worktree-relative path: {}",
+            path.display()
+        ));
+    }
     let absolute = root.join(path);
-    if fs::canonicalize(&absolute).map_err(|e| e.to_string())? != absolute {
+    if fs::canonicalize(&absolute).map_err(|e| format!("resolve {}: {e}", path.display()))?
+        != absolute
+    {
         return Err(format!("{} traverses a symbolic link", path.display()));
     }
-    fs::read_to_string(&absolute).map_err(|e| format!("read {}: {e}", path.display()))
+    if !fs::metadata(&absolute)
+        .map_err(|e| e.to_string())?
+        .is_file()
+    {
+        return Err(format!("expected a regular file: {}", path.display()));
+    }
+    Ok(absolute)
+}
+
+pub(super) fn read_source(root: &Path, path: &Path) -> Result<String, String> {
+    fs::read_to_string(checked_path(root, path)?)
+        .map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+/// Stage bytes on the target filesystem with the target file's original mode.
+pub(super) fn stage(
+    path: &Path,
+    content: &str,
+    permissions: fs::Permissions,
+) -> io::Result<TempPath> {
+    let mut file = NamedTempFile::new_in(path.parent().expect("worktree file has a parent"))?;
+    file.write_all(content.as_bytes())?;
+    file.as_file().set_permissions(permissions)?;
+    Ok(file.into_temp_path())
 }

@@ -1,6 +1,6 @@
 [package]
 name = "es-typesmith"
-description = "Diagnose and repair TypeScript imports after a Git merge"
+description = "Validate TypeScript projects and repair supported Git merge regressions"
 readme = "../../README.md"
 repository.workspace = true
 version.workspace = true
@@ -18,8 +18,10 @@ workspace = true
 [dependencies]
 oxc_allocator = "=0.102.0"
 oxc_ast = "=0.102.0"
+oxc_ast_visit = "=0.102.0"
 oxc_parser = { version = "=0.102.0", default-features = false }
 oxc_span = "=0.102.0"
+json5 = "1.3.7"
 serde.workspace = true
 serde_json.workspace = true
 similar = "2"
