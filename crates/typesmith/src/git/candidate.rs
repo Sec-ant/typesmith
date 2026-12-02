@@ -51,7 +51,7 @@ fn check_drivers(
     mut cmd: Command,
     revision: &str,
     paths: &[u8],
-    policy: Option<&MergePolicy>,
+    policy: &MergePolicy,
 ) -> Result<Vec<u8>, String> {
     cmd.args([
         "check-attr",
@@ -63,7 +63,7 @@ fn check_drivers(
     ]);
     // Reading an existing commit never invokes a merge driver. Its checkout
     // filters still have to reproduce the tracked file contents.
-    if policy.is_some() {
+    if policy.merging {
         cmd.arg("merge");
     }
     let attrs = with_input(&mut cmd, paths)?;
@@ -77,10 +77,10 @@ fn check_drivers(
     while let Some(path) = fields.next() {
         let name = fields.next().ok_or("invalid Git attribute output")?;
         let value = fields.next().ok_or("missing Git attribute value")?;
-        if name == b"merge"
-            && let Some(policy) = policy
-        {
+        if name == b"merge" {
             policy.check_driver(value)?;
+        } else {
+            policy.check_filter(value)?;
         }
         if matches!(value, b"unspecified" | b"unset")
             || (name == b"merge" && matches!(value, b"set" | b"text" | b"union" | b"binary"))
@@ -125,7 +125,7 @@ fn check_driver_config(
     dest: &Path,
     revision: &str,
     paths: &[u8],
-    policy: Option<&MergePolicy>,
+    policy: &MergePolicy,
 ) -> Result<(), String> {
     let effective = check_drivers(command(source), revision, paths, policy)?;
     if check_drivers(isolated(dest), revision, paths, policy)? != effective {
@@ -196,9 +196,13 @@ impl Repository {
         let commit = commit_id(&self.root, revision)?;
         clone_into(&self.root, dest)?;
         match tree_paths(dest, &commit)? {
-            TreePaths::Files(paths) => {
-                check_driver_config(&self.root, dest, &commit, &paths, None)?
-            }
+            TreePaths::Files(paths) => check_driver_config(
+                &self.root,
+                dest,
+                &commit,
+                &paths,
+                &MergePolicy::read(&self.root, false)?,
+            )?,
             TreePaths::Submodule(path) => {
                 return Err(format!(
                     "the donor revision needs an initialized Git submodule at {}",
@@ -226,10 +230,10 @@ impl Repository {
             "-z",
             &right,
         ]))?);
-        let policy = MergePolicy::read(&self.root)?;
+        let policy = MergePolicy::read(&self.root, true)?;
         clone_into(&self.root, dest)?;
         for revision in [&left, &right] {
-            check_driver_config(&self.root, dest, revision, &paths, Some(&policy))?;
+            check_driver_config(&self.root, dest, revision, &paths, &policy)?;
         }
         // A --no-checkout clone has no index or working-tree .gitattributes.
         // A normal merge reads the first parent's merge drivers.
@@ -273,9 +277,9 @@ impl Repository {
             }
         }
         if !new_paths.is_empty() {
-            check_driver_config(&self.root, dest, &left, &new_paths, Some(&policy))?;
+            check_driver_config(&self.root, dest, &left, &new_paths, &policy)?;
         }
-        check_drivers(isolated(dest), &tree, &merged_paths, Some(&policy))?;
+        check_drivers(isolated(dest), &tree, &merged_paths, &policy)?;
         let commit = line(isolated(dest).args([
             "-c",
             "user.name=Typesmith",

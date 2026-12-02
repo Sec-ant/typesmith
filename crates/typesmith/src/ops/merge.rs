@@ -86,7 +86,7 @@ pub fn merge(options: &MergeOptions) -> Result<MergeOutcome, String> {
         }
         GitMerge::Ready { tree } => tree,
     };
-    let candidate = Repository::open(scratch.path(), "HEAD")?;
+    let candidate = source.isolated_checkout(scratch.path(), "HEAD")?;
     let here = options
         .directory
         .canonicalize()

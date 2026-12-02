@@ -55,6 +55,38 @@ fn file_matches(request: &Path, provider: &Path) -> bool {
         && existing.next().is_none()
 }
 
+// Package-map targets are URL paths. Inspect segments before filesystem
+// normalization, which discards the very "." segments that Node rejects.
+fn package_target(relative: &str) -> Option<PathBuf> {
+    let mut path = PathBuf::new();
+    for raw in relative.split('/') {
+        let bytes = raw.as_bytes();
+        if raw.contains(['?', '#'])
+            || raw.trim_ascii_end() != raw
+            || bytes.iter().enumerate().any(|(i, b)| {
+                b.is_ascii_control()
+                    || (*b == b'%'
+                        && !bytes
+                            .get(i + 1..i + 3)
+                            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)))
+            })
+        {
+            return None;
+        }
+        let segment = percent_encoding::percent_decode_str(raw)
+            .decode_utf8()
+            .ok()?;
+        if matches!(segment.as_ref(), "" | "." | "..")
+            || segment.eq_ignore_ascii_case("node_modules")
+            || segment.contains(['/', '\\', '\0'])
+        {
+            return None;
+        }
+        path.push(segment.as_ref());
+    }
+    Some(path)
+}
+
 fn target_matches(
     entry: &Value,
     package: &Path,
@@ -64,14 +96,11 @@ fn target_matches(
 ) -> bool {
     match entry {
         Value::String(value) => value.strip_prefix("./").is_some_and(|relative| {
-            let path = relative.replace('*', capture);
-            !Path::new(&path)
-                .components()
-                .any(|part| matches!(part, std::path::Component::ParentDir))
-                // Node imports/exports use the named file directly. Relative
-                // source lookup (including extension and index probing) does
-                // not apply to package-map targets.
-                && package.join(path).canonicalize().ok().as_deref() == Some(provider)
+            // Unlike ordinary relative imports, package maps name the file exactly.
+            package_target(&relative.replace('*', capture))
+                .and_then(|path| package.join(path).canonicalize().ok())
+                .as_deref()
+                == Some(provider)
         }),
         // Require all supported loader modes to agree, and a runtime fallback.
         // A types-only declaration carries no evidence of the executable entry.
@@ -121,8 +150,12 @@ fn mapping_matches(
         })
         .peekable();
     matching.peek().is_some()
-        && matching
-            .all(|(target, capture)| target_matches(target, package, capture, provider, mode))
+        && matching.all(|(target, capture)| {
+            // Node also validates the wildcard subpath itself, even when
+            // text around '*' would turn '..' into an ordinary filename.
+            package_target(capture).is_some()
+                && target_matches(target, package, capture, provider, mode)
+        })
 }
 
 fn manifest(directory: &Path) -> Option<Value> {

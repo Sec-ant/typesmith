@@ -83,6 +83,11 @@ pub(super) fn omit_untracked(
         let kind = fs::symlink_metadata(&path)
             .map_err(|e| at(&path, e))?
             .file_type();
+        #[cfg(windows)]
+        if std::os::windows::fs::FileTypeExt::is_symlink_dir(&kind) {
+            fs::remove_dir(&path).map_err(|e| at(&path, e))?;
+            continue;
+        }
         if kind.is_dir() {
             fs::remove_dir_all(&path)
         } else {
@@ -157,13 +162,15 @@ fn at(path: &Path, error: io::Error) -> String {
 fn copy_link(source: &Path, copy: &Path, root: &Path, destination: &Path) -> io::Result<()> {
     let target = fs::read_link(source)?;
     let original = source.parent().expect("entry has a parent").join(&target);
-    // A parent step is resolved after the preceding symlink by the filesystem.
     // Keep workspace aliases intact unless the path first leaves the checkout.
     let stays_inside = original.strip_prefix(root).is_ok_and(|relative| {
         let mut prefix = root.to_owned();
-        for part in relative.components() {
+        let mut parts = relative.components().peekable();
+        while let Some(part) = parts.next() {
             prefix.push(part);
-            if part == Component::ParentDir
+            let directory_link = parts.peek().is_some()
+                && fs::symlink_metadata(&prefix).is_ok_and(|m| m.is_symlink());
+            if (part == Component::ParentDir || directory_link)
                 && !prefix.canonicalize().is_ok_and(|dir| dir.starts_with(root))
             {
                 return false;
@@ -182,10 +189,23 @@ fn copy_link(source: &Path, copy: &Path, root: &Path, destination: &Path) -> io:
             )
         }
     } else {
-        let physical = match original.canonicalize() {
-            Ok(physical) => physical,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => original,
-            Err(error) => return Err(error),
+        // A dangling target may exist only in the candidate. Rebase the suffix
+        // from its deepest existing ancestor so it cannot point back to the source.
+        let mut ancestor = original.as_path();
+        let physical = loop {
+            match ancestor.canonicalize() {
+                Ok(physical) if ancestor == original => break physical,
+                Ok(physical) => {
+                    let suffix = original
+                        .strip_prefix(ancestor)
+                        .expect("ancestor of link target");
+                    break physical.join(suffix);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    ancestor = ancestor.parent().ok_or(error)?;
+                }
+                Err(error) => return Err(error),
+            }
         };
         if let Ok(relative) = physical.strip_prefix(root) {
             destination.join(relative)
@@ -216,6 +236,31 @@ pub(super) fn replace(root: &Path, path: &Path, content: &str) -> Result<(), Str
         Ok(())
     };
     write().map_err(|error| format!("replace {}: {error}", path.display()))
+}
+
+#[cfg(test)]
+#[test]
+fn omitting_an_untracked_directory_link_preserves_its_target() {
+    let mirror = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    fs::write(external.path().join("tracked.ts"), "source").unwrap();
+    let link = PathBuf::from("untracked");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(external.path(), mirror.path().join(&link)).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(external.path(), mirror.path().join(&link)).unwrap();
+
+    omit_untracked(&mirror, &[link.clone()].into()).unwrap();
+    assert_eq!(
+        fs::symlink_metadata(mirror.path().join(link))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        fs::read(external.path().join("tracked.ts")).unwrap(),
+        b"source"
+    );
 }
 
 #[cfg(all(test, unix))]
@@ -273,15 +318,27 @@ mod tests {
         let enclosing = tempfile::tempdir().unwrap();
         let root = enclosing.path().canonicalize().unwrap().join("repo");
         fs::create_dir(&root).unwrap();
+        let shared = enclosing.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        symlink("../shared", root.join("hop")).unwrap();
+        symlink("../repo", shared.join("back")).unwrap();
         fs::write(root.join("helper.ts"), "source").unwrap();
         symlink(root.join("../repo/helper.ts"), root.join("absolute.ts")).unwrap();
         symlink("../repo/helper.ts", root.join("relative.ts")).unwrap();
+        symlink("hop/back/helper.ts", root.join("via-alias.ts")).unwrap();
+        symlink("hop/back/new.ts", root.join("dangling.ts")).unwrap();
         let preview = copy_tree(&root).unwrap();
         replace(preview.path(), Path::new("helper.ts"), "preview").unwrap();
-        for link in ["absolute.ts", "relative.ts"] {
+        for link in ["absolute.ts", "relative.ts", "via-alias.ts"] {
             assert_eq!(fs::read(preview.path().join(link)).unwrap(), b"preview");
             assert_eq!(fs::read(root.join(link)).unwrap(), b"source");
         }
+        fs::write(preview.path().join("new.ts"), "preview only").unwrap();
+        assert_eq!(
+            fs::read(preview.path().join("dangling.ts")).unwrap(),
+            b"preview only"
+        );
+        assert!(!root.join("dangling.ts").exists());
     }
 
     #[test]

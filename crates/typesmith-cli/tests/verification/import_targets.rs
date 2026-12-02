@@ -1,5 +1,4 @@
 //! Require the donor and consumer to resolve the same module in their projects.
-#[cfg(unix)]
 use super::passing_compiler;
 use super::{ENTRY_PROJECT, checker, commit, git, merge_topic, project, typesmith, unresolved};
 use std::{fs, path::Path, process::Command};
@@ -40,8 +39,11 @@ enum ProviderChange {
     AddUnrelated,
 }
 
+const COMMONJS: &str = r#"{"type":"commonjs"}"#;
+
 fn execute_consumer(root: &Path, file: &str) -> Vec<u8> {
     let emitted = tempfile::tempdir().unwrap();
+    fs::write(emitted.path().join("package.json"), COMMONJS).unwrap();
     let output = Command::new(checker())
         .current_dir(root)
         .args(["--project", "tsconfig.json", "--outDir"])
@@ -72,6 +74,7 @@ fn verify_provider_change(change: ProviderChange) {
     let fallback = matches!(change, ProviderChange::DeleteHigherPriority);
     fs::create_dir(root.join("new")).unwrap();
     let mut base = vec![
+        ("package.json", COMMONJS),
         ("entry.ts", "export {};\n"),
         ("peer.ts", old),
         ("old.ts", intended),
@@ -161,6 +164,99 @@ fn deleting_the_preferred_target_cannot_silently_select_the_donors_fallback() {
 #[ignore = "requires TSRS and Node; just replay supplies the pinned executable"]
 fn an_unrelated_tracked_file_preserves_the_donors_directory_target() {
     verify_provider_change(ProviderChange::AddUnrelated);
+}
+
+#[test]
+#[ignore = "requires pinned TSRS and Node"]
+fn an_argument_adapter_cannot_retarget_its_implementations_imports() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let config = r#"{"compilerOptions":{"strict":true,"module":"NodeNext","allowImportingTsExtensions":true,"noEmit":true,"types":[],"lib":["esnext"]}}"#;
+    let a = "export function run(s:string){return s.length;}";
+    let old = "import {run} from './a.ts';\n\n\n\n\nexport function save(input:string|{path:string}) {\n const value=typeof input==='string'?input:input.path;\n return run(value);\n}";
+    let new = "import {run} from './a.ts';\n\n\n\n\nexport function save({path:value}:{path:string}) {\n return run(value);\n}";
+    let imports = "import {run,flag} from './a.ts'; export {run,flag};";
+    let peer = "import {save} from './facade.ts'; save('seed');";
+    let client = "import {save} from './facade.ts'; export const result=save('new');";
+    project(
+        root,
+        config,
+        &[
+            ("package.json", r#"{"type":"module"}"#),
+            ("a.ts", &format!("{a} export const flag=true;")),
+            ("facade.ts", old),
+            ("imports.ts", imports),
+            ("peer.ts", peer),
+        ],
+    );
+    commit(
+        root,
+        "migrate the function and a separate import",
+        &[
+            ("a.ts", a),
+            (
+                "b.ts",
+                "export function run(s:string){return -1;} export const flag=true;",
+            ),
+            ("facade.ts", new),
+            ("imports.ts", &imports.replace("./a.ts", "./b.ts")),
+            ("peer.ts", &peer.replace("'seed'", "{path:'seed'}")),
+        ],
+    );
+    passing_compiler(root);
+    git(root, &["switch", "-q", "topic"]);
+    commit(
+        root,
+        "introduce both consumers",
+        &[
+            ("client.ts", client),
+            ("facade.ts", &old.replace("{run}", "{run,flag}")),
+        ],
+    );
+    passing_compiler(root);
+    merge_topic(root);
+    let output = typesmith(root, &["repair", "--write"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["reason"]
+            .as_str()
+            .unwrap()
+            .contains("change a runtime import in the adapted provider facade.ts"),
+        "{report}"
+    );
+    assert_eq!(fs::read_to_string(root.join("client.ts")).unwrap(), client);
+    // Both versions type-check. The imported dependency determines which
+    // value the wrapped call returns for the exact same argument.
+    let facade = new.replace("{run}", "{run,flag}");
+    assert_eq!(fs::read_to_string(root.join("facade.ts")).unwrap(), facade);
+    fs::write(
+        root.join("client.ts"),
+        client.replace("'new'", "{path:'new'}"),
+    )
+    .unwrap();
+    let observe = |provider: &str| {
+        let resolved = if provider == "./a.ts" {
+            facade.replace("{run,flag}", "{run}")
+        } else {
+            facade.replace("./a.ts", provider)
+        };
+        fs::write(root.join("facade.ts"), resolved).unwrap();
+        passing_compiler(root);
+        let out = Command::new("node")
+            .current_dir(root)
+            .args([
+                "--input-type=module",
+                "-e",
+                "console.log((await import('./client.ts')).result)",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(observe("./a.ts"), "3\n");
+    assert_eq!(observe("./b.ts"), "-1\n");
 }
 
 #[cfg(unix)]

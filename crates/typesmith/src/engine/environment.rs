@@ -115,7 +115,7 @@ fn installed_manifests(
 // A file: dependency can be an unpacked directory or an archive. Its manifest
 // specifier can stay identical while a merge changes the installed bytes.
 fn changed_local_package(
-    checkout: &Path,
+    checkout: &Repository,
     candidate: &Repository,
     manifests: &BTreeSet<PathBuf>,
     changed: &BTreeSet<PathBuf>,
@@ -156,8 +156,9 @@ fn changed_local_package(
                         relative.display()
                     )),
                 };
-                if let Some(old) = resolve(checkout)?
+                if let Some(old) = resolve(&checkout.root)?
                     && resolve(&candidate.root)?.as_ref() == Some(&old)
+                    && !checkout.has_untracked_contents(&old)?
                     && !changed
                         .iter()
                         .any(|file| file.starts_with(&old) || relative.starts_with(file))
@@ -198,9 +199,13 @@ pub(super) fn prepare(
         .collect();
     for directory in directories {
         for entry in fs::read_dir(checkout.root.join(directory)).map_err(|e| e.to_string())? {
-            let name = entry.map_err(|e| e.to_string())?.file_name();
-            let path = directory.join(name);
-            if installation_file(&path) {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = directory.join(entry.file_name());
+            if installation_file(&path)
+                && fs::metadata(entry.path())
+                    .map_err(|e| format!("inspect {}: {e}", path.display()))?
+                    .is_file()
+            {
                 policies.insert(path);
             }
         }
@@ -230,13 +235,60 @@ pub(super) fn prepare(
     if roots.is_empty() {
         return Ok(None);
     }
-    if let Some(reason) = changed_local_package(&checkout.root, candidate, &manifests, &changed)? {
+    if let Some(reason) = changed_local_package(checkout, candidate, &manifests, &changed)? {
         return Ok(Some(reason));
     }
     for root in roots {
         snapshot::install(&checkout.root, &candidate.root, &root)?;
     }
     Ok(None)
+}
+
+/// Verify the config for a historical or speculative checkout before using its
+/// compiler results. A package config in the prepared installation remains valid.
+pub(super) fn isolated_config(
+    executable: &Path,
+    root: &Path,
+    project: &Path,
+    live_checkout: &Path,
+) -> Result<Option<String>, String> {
+    if local_inheritance(root, project)? {
+        return Ok(None);
+    }
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let Some(inputs) = checker::config_inputs(executable, &root, project)? else {
+        return Ok(Some("cannot verify isolated configuration: this checker does not expose its config reads and the extends chain is not entirely relative to the isolated checkout".into()));
+    };
+    for input in inputs {
+        if input.starts_with(live_checkout)
+            || input
+                .canonicalize()
+                .is_ok_and(|file| file.starts_with(live_checkout))
+        {
+            return Ok(Some(format!(
+                "isolated configuration reads {} from the live checkout",
+                input.display()
+            )));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn prepare_history(
+    source: &Repository,
+    historical: &Repository,
+    project: &Path,
+    executable: &Path,
+) -> Result<Option<String>, String> {
+    if let Some(reason) = prepare(source, historical)? {
+        return Ok(Some(reason));
+    }
+    if !historical.root.join(project).is_file() {
+        return Ok(Some(
+            "the selected project is absent from the historical checkout".into(),
+        ));
+    }
+    isolated_config(executable, &historical.root, project, source.live_root())
 }
 
 /// Check both compiled sources and the inputs used by the compiler to expand the

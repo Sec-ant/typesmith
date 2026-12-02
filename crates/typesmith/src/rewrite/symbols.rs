@@ -106,6 +106,16 @@ fn bound_object(
     else {
         return false;
     };
+    local_object(sem, sym, edits, old, new)
+}
+
+fn local_object(
+    sem: &Semantic<'_>,
+    sym: SymbolId,
+    edits: &BTreeSet<usize>,
+    old: &str,
+    new: &str,
+) -> bool {
     let declaration = sem.symbol_declaration(sym);
     if matches!(
         sem.nodes()
@@ -123,6 +133,7 @@ fn bound_object(
         return false;
     };
     d.kind == VariableDeclarationKind::Const
+        && !visible_to_eval(sem, sym)
         && object_key(object, old, new).is_some_and(|key| edits.contains(&key))
         && sem.symbol_references(sym).all(|r| {
             matches!(sem.nodes().parent_kind(r.node_id()),AstKind::StaticMemberExpression(m)
@@ -166,21 +177,12 @@ pub(crate) fn runtime_modules(
                     if !edits.contains(&key) {
                         continue;
                     }
-                    match sem.nodes().parent_kind(node.id()) {
-                        AstKind::VariableDeclarator(d) => {
-                            let binding = d.id.get_binding_identifier()?.symbol_id.get()?;
-                            if visible_to_eval(sem, binding) {
-                                return None;
-                            }
-                        }
-                        _ if sem
-                            .scoping()
-                            .scope_flags(sem.scoping().root_scope_id())
-                            .contains_direct_eval() =>
-                        {
-                            return None;
-                        }
-                        _ => (),
+                    let AstKind::VariableDeclarator(d) = sem.nodes().parent_kind(node.id()) else {
+                        return None;
+                    };
+                    let binding = d.id.get_binding_identifier()?.symbol_id.get()?;
+                    if !local_object(sem, binding, edits, old, new) {
+                        return None;
                     }
                     proven.insert(key);
                 }

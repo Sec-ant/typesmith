@@ -206,3 +206,62 @@ fn source_driver_registered_under_a_builtin_name_is_reported() {
         "{reason}"
     );
 }
+
+#[test]
+fn configured_filters_with_names_resembling_attribute_states_are_reported() {
+    for state in ["unset", "unspecified"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        directory_rename_history(root, false);
+        git(root, &["config", "merge.directoryRenames", "true"]);
+        fs::write(
+            root.join(".gitattributes"),
+            format!("y/extra.txt filter={state}\n"),
+        )
+        .unwrap();
+        commit(root, "set a filter on the generated destination");
+        git(
+            root,
+            &["config", &format!("filter.{state}.smudge"), "false"],
+        );
+        let out = merge(root, &["--json"], OsStr::new("unavailable-checker"), 2);
+        let json: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{state} also names a registered filter"))
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the selected compiler"]
+fn merge_renormalization_honors_the_sources_autocrlf() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-qb", "ours"]);
+    git(root, &["config", "core.autocrlf", "false"]);
+    fs::write(root.join("tsconfig.json"), "{}").unwrap();
+    fs::write(root.join("app.ts"), "export {};").unwrap();
+    let path = root.join("lines.txt");
+    fs::write(&path, b"one\r\ntwo\r\nthree\r\n").unwrap();
+    commit(root, "publish CRLF lines");
+    git(root, &["switch", "-qc", "topic"]);
+    fs::write(&path, b"one\r\ntwo\r\nTHREE\r\n").unwrap();
+    commit(root, "edit the final line with CRLF");
+    git(root, &["switch", "-q", "ours"]);
+    fs::write(&path, b"ONE\ntwo\nthree\n").unwrap();
+    commit(root, "normalize and edit the first line");
+    git(root, &["config", "core.autocrlf", "input"]);
+    git(root, &["config", "merge.renormalize", "true"]);
+    let expected = git(root, &["merge-tree", "--write-tree", "ours", "topic"]);
+    let checker = std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into());
+    let result = merge(root, &["--write-tree"], &checker, 0);
+    assert_eq!(result.stdout, expected);
+    let tree = std::str::from_utf8(&expected).unwrap().trim();
+    assert_eq!(
+        git(root, &["show", &format!("{tree}:lines.txt")]),
+        b"ONE\ntwo\nTHREE\n"
+    );
+}

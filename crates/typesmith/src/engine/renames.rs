@@ -153,10 +153,7 @@ fn checkout(
 ) -> Result<bool, String> {
     repo.checkout_revision(revision, root)?;
     let historical = Repository::open(root, revision)?;
-    if environment::prepare(repo, &historical)?.is_some() {
-        return Ok(false);
-    }
-    if !root.join(project).exists() {
+    if environment::prepare_history(repo, &historical, project, exe)?.is_some() {
         return Ok(false);
     }
     let report = checker::inspect(exe, root, project)?;
@@ -316,8 +313,16 @@ fn replay(
     let Some(kind) = rewrite::symbol_kind(&site.path, &originals[&site.path], site.offset) else {
         return Ok(None);
     };
+    let Some(edits) = project_edits(repo, consumer, &originals, &forward.files, diagnostics)?
+    else {
+        return Ok(None);
+    };
     let mut modules = BTreeSet::new();
     for (path, sites) in &forward.sites {
+        // Keys already renamed by the donor keep their merged runtime spelling.
+        if kind == rewrite::SymbolKind::Property && !edits.contains_key(path) {
+            continue;
+        }
         let Some(dependencies) = rewrite::runtime_modules(
             path,
             &originals[path],
@@ -344,10 +349,6 @@ fn replay(
             }
         }
     }
-    let Some(edits) = project_edits(repo, consumer, &originals, &forward.files, diagnostics)?
-    else {
-        return Ok(None);
-    };
     if !install(root, &originals, &forward.files)? {
         return Ok(None);
     }

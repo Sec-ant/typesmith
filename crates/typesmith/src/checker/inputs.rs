@@ -30,13 +30,26 @@ pub(super) fn external(executable: &Path, root: &Path, project: &Path) -> Result
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let mut directories = BTreeSet::new();
     let mut external = false;
+    let mut program = None;
     let mut saw_input = false;
     let mut saw_reason = false;
     for line in trace.lines() {
         let entry = root.join(line);
         // Classic tsc uses two spaces, TSRS three. File names can start with either.
-        if let Some(indented) = line.strip_prefix("  ")
-            && !entry.is_file()
+        let indented = line.strip_prefix("  ");
+        let padded_input = if indented.is_some() && entry.is_file() {
+            // A real but unused file can have exactly the spelling of a reason.
+            if program.is_none() {
+                program = Some(source_files(executable, &root, project)?);
+            }
+            program
+                .as_ref()
+                .is_some_and(|files| files.contains(Path::new(line)))
+        } else {
+            false
+        };
+        if let Some(indented) = indented
+            && !padded_input
         {
             let reason = indented.strip_prefix(' ').unwrap_or(indented);
             if reason.starts_with("File is CommonJS module because ")
@@ -108,7 +121,7 @@ mod tests {
         let config = Path::new("tsconfig.json");
         fs::write(
             root.join(config),
-            r#"{"compilerOptions":{"module":"nodenext","types":[]},"files":["entry.ts"]}"#,
+            r#"{"compilerOptions":{"module":"nodenext","types":[],"lib":["es5"]},"files":["entry.ts"]}"#,
         )
         .unwrap();
         let executable =
@@ -121,6 +134,12 @@ mod tests {
             "/// <reference lib=\"dom\" />\nexport type {T} from 'prepared'; export type {P} from './   padded';",
         )
         .unwrap();
+        let trace = listing(&executable, &root, config, true).unwrap();
+        let library_reason = trace
+            .lines()
+            .find(|line| line.ends_with("specified in compilerOptions"))
+            .unwrap();
+        fs::write(root.join(library_reason), "unused").unwrap();
         assert!(!external(&executable, &root, config).unwrap());
         for (name, specifier) in [("local.ts", "../local"), ("lib.es5.d.ts", "../lib.es5")] {
             fs::write(tmp.path().join(name), "export type T = string;").unwrap();

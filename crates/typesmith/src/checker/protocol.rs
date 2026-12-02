@@ -1,4 +1,5 @@
 //! Exchange Content-Length framed JSON-RPC messages with TSRS over stdio.
+use command_group::{CommandGroup, GroupChild};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -16,7 +17,7 @@ struct WriteRequest {
 }
 
 pub(super) struct Session {
-    child: Child,
+    child: GroupChild,
     writes: mpsc::Sender<WriteRequest>,
     incoming: Receiver<Result<Value, String>>,
     next_id: u32,
@@ -85,14 +86,18 @@ impl Session {
     }
 
     pub(super) fn start(command: &mut Command) -> Result<Self, String> {
-        let mut child = command
+        let mut group = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .group();
+        #[cfg(windows)]
+        group.kill_on_drop(true);
+        let mut child = group
             .spawn()
             .map_err(|e| format!("start TSRS language server: {e}"))?;
-        let writes = writer(&mut child);
-        let mut stdout = BufReader::new(child.stdout.take().expect("piped server output"));
+        let writes = writer(child.inner());
+        let mut stdout = BufReader::new(child.inner().stdout.take().expect("piped server output"));
         let (sender, incoming) = mpsc::sync_channel(8);
         std::thread::spawn(move || {
             loop {
@@ -197,33 +202,21 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // No workspace edits are sent to the server's filesystem. Close even
-        // after a protocol failure or timeout so the process cannot outlive the checkout.
+        // Compiler launchers may pass these pipes to a child in the process group or job.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
     fn stalled_input_obeys_the_deadline_and_the_child_is_reaped() {
-        let mut child = Command::new("sleep")
-            .arg("8")
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        let writes = writer(&mut child);
-        let (_, incoming) = mpsc::channel();
-        let mut session = Session {
-            child,
-            writes,
-            incoming,
-            next_id: 0,
-        };
+        let mut session = Session::start(Command::new("sleep").arg("8")).unwrap();
+        let pid = session.child.id();
         let start = Instant::now();
         let result = session.send(
             json!("x".repeat(2 * 1024 * 1024)),
@@ -240,5 +233,54 @@ mod tests {
                 .status
                 .success()
         );
+    }
+    #[test]
+    fn dropping_a_wrapper_also_closes_its_childs_protocol_pipe() {
+        #[cfg(unix)]
+        let mut session = Session::start(Command::new("sh").args([
+            "-c",
+            "(printf 'Content-Length: 2\\r\\n\\r\\n{}'; exec sleep 20) &",
+        ]))
+        .unwrap();
+        #[cfg(windows)]
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let mut session = {
+            std::fs::write(
+                dir.path().join("wrapper.cmd"),
+                concat!("@echo off\r\n",
+                    "start \"\" /B powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"",
+                    "$out=[Console]::OpenStandardOutput(); ",
+                    "$bytes=[Text.Encoding]::ASCII.GetBytes('Content-Length: 2'+[char]13+[char]10+[char]13+[char]10+'{}'); ",
+                    "$out.Write($bytes,0,$bytes.Length); $out.Flush(); Start-Sleep -Seconds 20\"\r\n"),
+            )
+            .unwrap();
+            Session::start(
+                Command::new("cmd.exe")
+                    .args(["/D", "/C", "wrapper.cmd"])
+                    .current_dir(dir.path()),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            session
+                .incoming
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .unwrap(),
+            json!({})
+        );
+        assert!(session.child.inner().wait().unwrap().success());
+        assert!(matches!(
+            session.incoming.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        let (_, replacement) = mpsc::channel();
+        let pipe = std::mem::replace(&mut session.incoming, replacement);
+        drop(session);
+        let closed = pipe
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the wrapper child kept stdout open");
+        assert!(closed.unwrap_err().contains("closed its output"));
     }
 }

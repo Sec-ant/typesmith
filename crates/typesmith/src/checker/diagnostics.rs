@@ -67,8 +67,10 @@ pub(super) fn parse_header(line: &str, root: &Path) -> Option<Diagnostic> {
             message: message.to_owned(),
         })
     };
-    if let Some(body) = line.strip_prefix("error TS") {
-        return parse(None, None, None, body);
+    if let Some(body) = line.strip_prefix("error TS")
+        && let Some(global) = parse(None, None, None, body)
+    {
+        return Some(global);
     }
     let mut choices = line
         .match_indices("): error TS")
@@ -117,6 +119,17 @@ mod tests {
         assert_eq!(diag.message, message);
         std::fs::write(temp.path().join("a"), "").unwrap();
         assert!(parse_diagnostics(&text, temp.path()).is_err());
+    }
+
+    #[test]
+    fn a_source_name_can_start_with_the_global_error_prefix() {
+        let diag = parse_header(
+            "error TS notes.ts(1,7): error TS2322: Type differs.",
+            Path::new("."),
+        )
+        .unwrap();
+        assert_eq!(diag.file.as_deref(), Some(Path::new("error TS notes.ts")));
+        assert_eq!(diag.code, 2322);
     }
 
     #[test]

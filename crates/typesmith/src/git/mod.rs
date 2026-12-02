@@ -114,6 +114,7 @@ fn with_input(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>, String> {
 pub(super) struct Repository {
     pub(super) root: PathBuf,
     pub(super) head: String,
+    live_checkout: Option<PathBuf>,
 }
 
 impl Repository {
@@ -125,7 +126,25 @@ impl Repository {
                 "check out the requested revision first so TSRS sees its installed project".into(),
             );
         }
-        Ok(Self { root, head })
+        Ok(Self {
+            root,
+            head,
+            live_checkout: None,
+        })
+    }
+
+    pub(super) fn isolated_checkout(
+        &self,
+        directory: &Path,
+        revision: &str,
+    ) -> Result<Self, String> {
+        let mut repo = Self::open(directory, revision)?;
+        repo.live_checkout = Some(self.live_root().to_owned());
+        Ok(repo)
+    }
+
+    pub(super) fn live_root(&self) -> &Path {
+        self.live_checkout.as_deref().unwrap_or(&self.root)
     }
 
     pub(super) fn git_dir(&self) -> Result<PathBuf, String> {
@@ -155,6 +174,21 @@ impl Repository {
             .filter(|p| !p.is_empty())
             .map(|p| git_path(p).map(Path::to_owned))
             .collect()
+    }
+
+    /// An npm file dependency can pack files ignored by the enclosing repository.
+    pub(super) fn has_untracked_contents(&self, directory: &Path) -> Result<bool, String> {
+        let others = run(command(&self.root)
+            .args([
+                "ls-files",
+                "--others",
+                "--directory",
+                "--no-empty-directory",
+                "-z",
+                "--",
+            ])
+            .arg(directory))?;
+        Ok(!others.is_empty())
     }
 
     pub(super) fn untracked_files(&self) -> Result<std::collections::BTreeSet<PathBuf>, String> {

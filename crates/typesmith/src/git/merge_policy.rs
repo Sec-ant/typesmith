@@ -8,17 +8,19 @@ use std::{
 use super::{checked, command};
 
 pub(super) struct MergePolicy {
+    pub(super) merging: bool,
     default: String,
+    filters: BTreeSet<String>,
     options: BTreeMap<String, Option<String>>,
     overrides: BTreeSet<String>,
 }
 
 impl MergePolicy {
-    pub(super) fn read(root: &Path) -> Result<Self, String> {
+    pub(super) fn read(root: &Path, merging: bool) -> Result<Self, String> {
         // Only these scalar settings affect rename detection or normalization.
         // Git's own parser handles boolean aliases, numeric limits, and precedence
         // between the diff.* and merge.* settings.
-        let keys = r"^(merge\.(default|renames|renamelimit|directoryrenames|renormalize|(text|binary|union|set|unset|unspecified)\.(driver|name|recursive))|diff\.(renames|renamelimit))$";
+        let keys = r"^(merge\.(default|renames|renamelimit|directoryrenames|renormalize|(text|binary|union|set|unset|unspecified)\.(driver|name|recursive))|diff\.(renames|renamelimit)|core\.autocrlf|filter\.(unset|unspecified)\.(clean|smudge|process|required))$";
         let output = command(root)
             // GIT_CONFIG overrides only the config subcommand, not a normal merge.
             .env_remove("GIT_CONFIG")
@@ -27,6 +29,7 @@ impl MergePolicy {
             .map_err(|e| format!("read Git merge configuration: {e}"))?;
         let mut options = BTreeMap::new();
         let mut overrides = BTreeSet::new();
+        let mut filters = BTreeSet::new();
         if output.status.code() != Some(1) {
             let data = checked(output)?;
             for field in data.split(|b| *b == 0).filter(|f| !f.is_empty()) {
@@ -34,11 +37,15 @@ impl MergePolicy {
                 let key = std::str::from_utf8(parts.next().expect("nonempty config entry"))
                     .map_err(|e| e.to_string())?;
                 let mut components = key.split('.');
-                if let (Some("merge"), Some(name), Some(_)) =
+                if let (Some(section), Some(name), Some(_)) =
                     (components.next(), components.next(), components.next())
                 {
                     // An override's shell command is never copied or executed.
-                    overrides.insert(name.to_owned());
+                    if section == "filter" {
+                        filters.insert(name.to_owned());
+                    } else {
+                        overrides.insert(name.to_owned());
+                    }
                 } else {
                     let value = parts
                         .next()
@@ -54,13 +61,15 @@ impl MergePolicy {
             .and_then(Option::as_deref)
             .unwrap_or("")
             .to_owned();
-        if !matches!(default.as_str(), "" | "text" | "binary" | "union") {
+        if merging && !matches!(default.as_str(), "" | "text" | "binary" | "union") {
             return Err(format!(
                 "external default Git merge driver is unsupported: {default}"
             ));
         }
         Ok(Self {
+            merging,
             default,
+            filters,
             options,
             overrides,
         })
@@ -73,6 +82,18 @@ impl MergePolicy {
                 None => key.to_owned(),
             });
         }
+    }
+
+    pub(super) fn check_filter(&self, value: &[u8]) -> Result<(), String> {
+        if matches!(value, b"unset" | b"unspecified") {
+            let name = std::str::from_utf8(value).expect("ASCII attribute state");
+            if self.filters.contains(name) {
+                return Err(format!(
+                    "ambiguous Git filter attribute: {name} also names a registered filter"
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn check_driver(&self, attribute: &[u8]) -> Result<(), String> {

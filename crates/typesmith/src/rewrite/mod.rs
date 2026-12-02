@@ -2,7 +2,7 @@ mod arguments;
 mod calls;
 mod properties;
 mod symbols;
-pub(super) use symbols::{runtime_modules, symbol_kind};
+pub(super) use symbols::{SymbolKind, runtime_modules, symbol_kind};
 
 use std::{collections::BTreeSet, ops::Range, path::Path};
 

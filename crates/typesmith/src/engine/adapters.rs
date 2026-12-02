@@ -99,9 +99,7 @@ impl Revision {
             let copy = scratch(&repo.root)?;
             repo.checkout_revision(rev, copy.path())?;
             let historical = Repository::open(copy.path(), rev)?;
-            if !historical.root.join(project).is_file()
-                || environment::prepare(repo, &historical)?.is_some()
-            {
+            if environment::prepare_history(repo, &historical, project, exe)?.is_some() {
                 return Ok(None);
             }
             resolve(&historical.root)?

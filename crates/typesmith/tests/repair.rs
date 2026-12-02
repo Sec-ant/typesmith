@@ -6,7 +6,9 @@ use typesmith::{RepairOptions, RepairOutcome, repair};
 fn git(root: &Path, args: &[&str]) -> Vec<u8> {
     let mut command = Command::new("git");
     for (key, _) in std::env::vars_os() {
-        if key.as_encoded_bytes().starts_with(b"GIT_") {
+        if key.as_encoded_bytes().get(..4).is_some_and(|prefix| {
+            prefix == b"GIT_" || cfg!(windows) && prefix.eq_ignore_ascii_case(b"GIT_")
+        }) {
             command.env_remove(key);
         }
     }
@@ -41,6 +43,18 @@ fn git(root: &Path, args: &[&str]) -> Vec<u8> {
 fn commit(root: &Path, message: &str) {
     git(root, &["add", "--all"]);
     git(root, &["commit", "-qm", message]);
+}
+
+#[cfg(windows)]
+#[test]
+fn fixture_git_add_uses_its_own_index() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-q"]);
+    fs::write(root.join("input.ts"), "export {};").unwrap();
+    git(root, &["add", "input.ts"]);
+    assert!(root.join(".git/index").is_file());
+    assert_eq!(git(root, &["ls-files", "-z"]), b"input.ts\0");
 }
 
 #[test]

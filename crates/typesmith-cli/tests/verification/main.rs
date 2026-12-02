@@ -99,8 +99,6 @@ fn inherited_duplicate_property_remains_unresolved() {
 #[test]
 #[ignore = "requires TSRS; just replay supplies the pinned executable"]
 fn printed_patch_applies_with_lone_cr_and_no_final_lf() {
-    use std::io::Write;
-
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let imports = "import { value } from './old'; export { value };";
@@ -135,11 +133,9 @@ fn printed_patch_applies_with_lone_cr_and_no_final_lf() {
         .output()
         .unwrap();
     assert!(preview.status.success(), "{preview:?}");
-    let mut patch = tempfile::NamedTempFile::new().unwrap();
-    patch.write_all(&preview.stdout).unwrap();
-    let file = patch.path().to_str().unwrap();
-    git(root, &["apply", "--check", file]);
-    git(root, &["apply", file]);
+    fs::write(root.join("preview.patch"), &preview.stdout).unwrap();
+    git(root, &["apply", "--check", "preview.patch"]);
+    git(root, &["apply", "preview.patch"]);
     for (path, before) in [("caller.ts", source), ("final-cr.ts", with_final_cr)] {
         assert_eq!(
             fs::read(root.join(path)).unwrap(),

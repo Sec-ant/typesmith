@@ -58,18 +58,31 @@ pub(super) fn verify(
     }
     let mut by_parent = BTreeMap::<&str, Vec<&Migration>>::new();
     let mut queries = BTreeSet::new();
+    let mut changed_runtime_imports = BTreeSet::new();
+    let executes_import = |migration: &Migration| {
+        !migration.values.is_empty() || (verbatim_module_syntax && !migration.declaration_type_only)
+    };
     for migration in &evidence.migrations {
+        if executes_import(migration) {
+            changed_runtime_imports.insert(&migration.consumer);
+        }
         by_parent
             .entry(&migration.donor)
             .or_default()
             .push(migration);
         queries.insert((migration.consumer.clone(), migration.module.clone()));
     }
-    // Only an import edit in the adapted caller can redirect its existing
-    // lexical binding. All other edits keep that part of the verified source.
     let mut expected = BTreeSet::new();
     let mut calls = BTreeMap::new();
     for binding in &evidence.bindings {
+        // The declaration still has the same body, but a helper it calls can now
+        // come from a different implementation after composing the import edit.
+        if changed_runtime_imports.contains(&binding.provider) {
+            return Ok(Some(format!(
+                "the composed edits change a runtime import in the adapted provider {}",
+                binding.provider.display()
+            )));
+        }
         if !evidence
             .migrations
             .iter()
@@ -112,7 +125,7 @@ pub(super) fn verify(
         repo.checkout_revision(parent, checkout.path())
             .map_err(|error| format!("cannot verify the migration parent: {error}"))?;
         let donor = Repository::open(checkout.path(), parent)?;
-        if let Some(reason) = environment::prepare(repo, &donor)? {
+        if let Some(reason) = environment::prepare_history(repo, &donor, project, executable)? {
             return Ok(Some(format!(
                 "migration parent has incompatible installation inputs: {reason}"
             )));
@@ -140,8 +153,7 @@ pub(super) fn verify(
                 return Ok(invalid());
             };
             let values = &migration.values;
-            let loads_module =
-                !values.is_empty() || (verbatim_module_syntax && !migration.declaration_type_only);
+            let loads_module = executes_import(migration);
             if !migration.witnesses.iter().all(|path| {
                 origins.get(&(path.clone(), module.clone())) == Some(target)
                     && (!loads_module

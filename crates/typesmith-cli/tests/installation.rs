@@ -71,3 +71,53 @@ fn retargeted_archive_symlink_invalidates_the_installed_dependency() {
     git(root, &["switch", "-q", "ours"]);
     check_input(root, "current.tgz");
 }
+
+#[test]
+fn an_ignored_local_package_input_prevents_reusing_the_installed_copy() {
+    let temp = prepare_repo(r#"{"dependencies":{"api":"file:vendor/api"}}"#);
+    let root = temp.path();
+    fs::create_dir_all(root.join("vendor/api")).unwrap();
+    fs::write(
+        root.join("vendor/api/package.json"),
+        r#"{"name":"api","version":"1.0.0","files":["generated.d.ts"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join(".gitignore"),
+        "node_modules/\nvendor/api/generated.d.ts\n",
+    )
+    .unwrap();
+    commit(root, "track the local package manifest");
+    git(root, &["branch", "topic"]);
+    fs::write(
+        root.join("vendor/api/generated.d.ts"),
+        "export declare const value: string;",
+    )
+    .unwrap();
+    fs::create_dir(root.join("node_modules/api")).unwrap();
+    fs::copy(
+        root.join("vendor/api/generated.d.ts"),
+        root.join("node_modules/api/generated.d.ts"),
+    )
+    .unwrap();
+    check_input(root, "vendor/api");
+}
+
+#[test]
+#[ignore = "requires the selected compiler"]
+fn a_directory_with_a_patch_suffix_is_not_an_installation_policy() {
+    let temp = prepare_repo("{}");
+    let root = temp.path();
+    fs::create_dir(root.join("notes.patch")).unwrap();
+    fs::write(root.join("notes.patch/index.txt"), "notes").unwrap();
+    fs::write(root.join("app.ts"), "export {};").unwrap();
+    commit(root, "track notes beside the installation");
+    git(root, &["branch", "topic"]);
+    let out = support::command(env!("CARGO_BIN_EXE_typesmith"))
+        .current_dir(root)
+        .args(["merge", "topic", "--json", "--checker"])
+        .arg(std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into()))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+}

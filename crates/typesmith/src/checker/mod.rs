@@ -148,9 +148,12 @@ pub(super) fn configuration_change(
     }
     // --showConfig can succeed despite an unreadable nested extends target,
     // including when every option it supplied has already been overridden.
-    if let Some(error) = reported(&list_output(executable, root, project, false)?)? {
+    let list = list_output(executable, root, project, false)?;
+    if let Some(error) = reported(&list)? {
         return Ok(Some(error));
     }
+    let text = std::str::from_utf8(&list.stdout).map_err(|e| e.to_string())?;
+    program_files(root, text)?;
     let updated: serde_json::Value =
         serde_json::from_slice(&expanded.stdout).map_err(|e| e.to_string())?;
     Ok((previous != &updated).then(|| "the expanded configuration changed".into()))
@@ -337,6 +340,10 @@ pub(super) fn source_files(
     project: &Path,
 ) -> Result<BTreeSet<PathBuf>, String> {
     let text = listing(executable, root, project, false)?;
+    program_files(root, &text)
+}
+
+fn program_files(root: &Path, text: &str) -> Result<BTreeSet<PathBuf>, String> {
     let physical_root = root.canonicalize().map_err(|e| e.to_string())?;
     let mut files = BTreeSet::new();
     for line in text.lines() {
@@ -378,6 +385,30 @@ fn failure(output: &Output) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_options_require_a_valid_successful_program_listing() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let checker = root.join("checker");
+        let project = Path::new("tsconfig.json");
+        let expanded = serde_json::json!({"files":["entry.ts"],"compilerOptions":{}});
+        fs::write(root.join(project), expanded.to_string()).unwrap();
+        fs::write(root.join("entry.ts"), "").unwrap();
+        fs::write(&checker, "#!/bin/sh\nfor arg do case \"$arg\" in --showConfig) cat tsconfig.json; exit 0;; --listFilesOnly) cat listing; exit 0;; esac; done\nexit 1\n").unwrap();
+        fs::set_permissions(&checker, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join("listing"), "file listing unavailable\n").unwrap();
+        assert!(configuration_change(&checker, root, project, &expanded).is_err());
+        fs::write(root.join("listing"), "entry.ts\n").unwrap();
+        assert_eq!(
+            configuration_change(&checker, root, project, &expanded).unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn projects_with_references_must_select_their_own_roots() {

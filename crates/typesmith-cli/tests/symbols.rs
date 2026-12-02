@@ -354,6 +354,19 @@ fn skips_sources_shared_by_two_leaves_of_one_solution() {
 
 #[test]
 #[ignore = "uses pinned TSRS LSP; run just replay"]
+fn preserves_keys_when_a_local_object_escapes_to_a_computed_reader() {
+    check(History {
+        api: "export interface Settings { old: number }",
+        donor_api: "export interface Settings { updated: number }",
+        peer: "export {};",
+        donor_peer: "export {};",
+        fresh: "import type {Settings} from './api'; const opts:Settings={old:1}; export const result=read(opts); function read(x:object){return (x as Record<string,number>)['old'];}",
+        expected: None,
+    });
+}
+
+#[test]
+#[ignore = "uses pinned TSRS LSP; run just replay"]
 fn preserves_a_structural_object_with_a_different_value_at_the_new_key() {
     check(History {
         api: "export interface Job {run:string}\n",

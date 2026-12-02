@@ -196,3 +196,120 @@ fn merge_requires_an_initialized_checkout_to_check_submodule_sources() {
     assert!(outcome["reason"].as_str().unwrap().contains("submodule"));
     assert!(outcome["tree"].is_null());
 }
+
+#[test]
+#[ignore = "requires a TypeScript checker; just replay supplies TSRS"]
+fn an_absolute_config_in_the_live_worktree_cannot_certify_an_exported_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let checker = std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into());
+    let oracle = || {
+        Command::new(&checker)
+            .current_dir(&root)
+            .args([
+                "--project",
+                "tsconfig.json",
+                "--noEmit",
+                "--pretty",
+                "false",
+            ])
+            .output()
+            .unwrap()
+    };
+    git(&root, &["init", "-qb", "ours"]);
+    fs::write(
+        root.join("tsconfig.json"),
+        serde_json::json!({
+            "extends":root.join("base.json"),"files":["entry.ts"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let settings = |strict| {
+        serde_json::json!({"compilerOptions":{"strict":strict,"types":[],"lib":["es5"]}})
+            .to_string()
+    };
+    fs::write(root.join("base.json"), settings(false)).unwrap();
+    fs::write(root.join("entry.ts"), "export {};").unwrap();
+    commit(&root, "shared config");
+    git(&root, &["switch", "-qc", "topic"]);
+    fs::write(root.join("base.json"), settings(true)).unwrap();
+    commit(&root, "enable strict checks");
+    assert!(oracle().status.success());
+    git(&root, &["switch", "-q", "ours"]);
+    fs::write(
+        root.join("entry.ts"),
+        "export function id(value) { return value; }",
+    )
+    .unwrap();
+    commit(&root, "add unannotated parameter");
+    assert!(oracle().status.success());
+
+    let candidate = merge(&root, &["--write-tree", "--json"], &checker, 1);
+    let report: serde_json::Value = serde_json::from_slice(&candidate.stdout).unwrap();
+    assert!(report["tree"].is_null(), "{report}");
+    assert_eq!(report["result"]["status"], "unresolved", "{report}");
+    assert!(
+        report["result"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("live checkout"),
+        "{report}"
+    );
+
+    git(
+        &root,
+        &["merge", "--no-ff", "-qm", "actual checkout", "topic"],
+    );
+    let actual = oracle();
+    assert!(!actual.status.success());
+    assert!(String::from_utf8(actual.stdout).unwrap().contains("TS7006"));
+}
+
+#[test]
+#[ignore = "requires a TypeScript checker; just replay supplies TSRS"]
+fn a_package_config_in_the_prepared_installation_can_certify_an_exported_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let checker = std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into());
+    git(root, &["init", "-qb", "ours"]);
+    fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"dependencies":{"settings":"1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{"extends":"settings","files":["entry.ts"]}"#,
+    )
+    .unwrap();
+    fs::write(root.join("entry.ts"), "export {};").unwrap();
+    let pkg = root.join("node_modules/settings");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"settings","version":"1.0.0","tsconfig":"base.json"}"#,
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("base.json"),
+        r#"{"compilerOptions":{"strict":true,"types":[],"lib":["es5"]}}"#,
+    )
+    .unwrap();
+    commit(root, "select the installed configuration");
+    git(root, &["switch", "-qc", "topic"]);
+    fs::write(
+        root.join("entry.ts"),
+        "export function id(value: string) { return value; }",
+    )
+    .unwrap();
+    commit(root, "add typed source");
+    git(root, &["switch", "-q", "ours"]);
+    fs::write(root.join("notes.md"), "settings\n").unwrap();
+    commit(root, "describe settings");
+    let candidate = merge(root, &["--write-tree", "--json"], &checker, 0);
+    let report: serde_json::Value = serde_json::from_slice(&candidate.stdout).unwrap();
+    assert_eq!(report["result"]["status"], "clean", "{report}");
+    assert!(report["tree"].is_string(), "{report}");
+}

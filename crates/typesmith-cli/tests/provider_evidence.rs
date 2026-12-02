@@ -80,7 +80,15 @@ fn combined_import_and_argument_changes_must_preserve_the_adapted_binding() {
         ],
         &[("client.ts", client)],
     );
-    assert_eq!(check(root.path(), 1)["status"], "unresolved");
+    let outcome = check(root.path(), 1);
+    assert_eq!(outcome["status"], "unresolved");
+    assert!(
+        outcome["reason"]
+            .as_str()
+            .unwrap()
+            .contains("redirect the adapted call in client.ts to a different provider"),
+        "{outcome}"
+    );
     assert_eq!(
         fs::read_to_string(root.path().join("client.ts")).unwrap(),
         client
@@ -422,16 +430,28 @@ fn an_erased_peer_cannot_witness_a_side_effect_import() {
 #[test]
 #[ignore = "requires pinned TSRS and Node"]
 fn package_maps_name_exact_files_without_probing_typescript_extensions() {
-    for (module, target) in [
-        ("example", "./api"),
-        ("#entry", "./api"),
-        ("example", "./api.ts"),
-        ("#entry", "./api.ts"),
+    const INVALID: &str = "ERR_INVALID_PACKAGE_TARGET";
+    for (module, target, file, loader_result) in [
+        ("example", "./api", "api.ts", "ERR_MODULE_NOT_FOUND"),
+        ("#entry", "./api", "api.ts", "ERR_MODULE_NOT_FOUND"),
+        ("example", "./api.ts", "api.ts", "loaded"),
+        ("#entry", "./api.ts", "api.ts", "loaded"),
+        ("example", "././api.ts", "api.ts", INVALID),
+        ("#entry", "./dist/./api.ts", "dist/api.ts", INVALID),
+        ("example", "./dist/%2e/api.ts", "dist/api.ts", INVALID),
+        ("#entry", "./%6EoDe_MoDuLeS/api.ts", "api.ts", INVALID),
+        ("example", "./api%2ets", "api.ts", "loaded"),
+        (
+            "#entry/..",
+            "./prefix*suffix.ts",
+            "prefix..suffix.ts",
+            "ERR_INVALID_MODULE_SPECIFIER",
+        ),
     ] {
         let source = "import {read} from './old.js'; export const value=read();";
         let new = source.replace("./old.js", module);
-        let config = serde_json::json!({"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext","paths":{(module):["./api.ts"]},"lib":["esnext"],"types":[],"strict":true,"noEmit":true}});
-        let manifest = serde_json::json!({"name":"example","type":"module","exports":{"import":target},"imports":{"#entry":target}});
+        let config = serde_json::json!({"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext","paths":{(module):[format!("./{file}")]},"lib":["esnext"],"types":[],"strict":true,"noEmit":true}});
+        let manifest = serde_json::json!({"name":"example","type":"module","exports":{"import":target},"imports":{"#entry":target,"#entry/*":target}});
         let dir = history(
             &[
                 ("tsconfig.json", &config.to_string()),
@@ -442,22 +462,15 @@ fn package_maps_name_exact_files_without_probing_typescript_extensions() {
             &[
                 ("peer.mts", &new),
                 ("old.ts", "export {};"),
-                ("api.ts", "export const read=()=>1;"),
+                (file, "export const read=()=>1;"),
             ],
             &[("client.mts", source)],
         );
-        let exists = target.ends_with(".ts");
+        let exists = loader_result == "loaded";
         let probe = format!(
             "try {{ await import('{module}'); console.log('loaded') }} catch (e) {{ console.log(e.code) }}"
         );
-        assert_eq!(
-            node(dir.path(), &probe),
-            if exists {
-                "loaded\n"
-            } else {
-                "ERR_MODULE_NOT_FOUND\n"
-            }
-        );
+        assert_eq!(node(dir.path(), &probe).trim(), loader_result, "{target}");
         check(dir.path(), if exists { 0 } else { 1 });
         assert_eq!(
             fs::read_to_string(dir.path().join("client.mts")).unwrap(),

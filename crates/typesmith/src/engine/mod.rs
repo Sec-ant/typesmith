@@ -65,6 +65,12 @@ pub(super) fn verify(
             candidate_diagnostics: Vec::new(),
         })
     };
+    if target == Target::Candidate
+        && let Some(reason) =
+            environment::isolated_config(executable, &repo.root, project, repo.live_root())?
+    {
+        return unresolved(&reason);
+    }
     let untracked = if target == Target::Candidate {
         Default::default()
     } else {
@@ -115,6 +121,11 @@ pub(super) fn verify(
         None
     } else {
         let copy = snapshot::copy_tree(&repo.root)?;
+        if let Some(reason) =
+            environment::isolated_config(executable, copy.path(), project, repo.live_root())?
+        {
+            return unresolved(&reason);
+        }
         let mut baseline = inspect(copy.path())?;
         baseline.diagnostics.sort();
         if baseline.external_roots

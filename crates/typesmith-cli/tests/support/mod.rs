@@ -4,7 +4,9 @@ use std::{ffi::OsStr, process::Command};
 pub(super) fn command(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
     for (key, _) in std::env::vars_os() {
-        if key.as_encoded_bytes().starts_with(b"GIT_") {
+        if key.as_encoded_bytes().get(..4).is_some_and(|prefix| {
+            prefix == b"GIT_" || cfg!(windows) && prefix.eq_ignore_ascii_case(b"GIT_")
+        }) {
             cmd.env_remove(key);
         }
     }
