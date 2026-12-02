@@ -24,10 +24,10 @@ const INSTALL_KEYS: &[&str] = &[
     "scripts",
 ];
 
-fn inputs(manifest: Option<&str>) -> Result<serde_json::Value, String> {
+fn inputs(manifest: Option<&[u8]>) -> Result<serde_json::Value, String> {
     let mut selected = serde_json::Map::new();
-    if let Some(text) = manifest {
-        let json: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    if let Some(bytes) = manifest {
+        let json: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         for key in INSTALL_KEYS {
             if let Some(value) = json.get(key) {
                 selected.insert((*key).into(), value.clone());
@@ -73,12 +73,13 @@ pub(super) fn prepare(
         .filter(|path| installation_file(path))
         .collect();
     for path in changed {
-        let target = candidate.source(&candidate.head, &path)?;
-        let installed = match fs::read_to_string(checkout.root.join(&path)) {
-            Ok(source) => Some(source),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => return Err(format!("read {}: {err}", path.display())),
+        let read = |root: &Path| match fs::read(root.join(&path)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(format!("read {}: {err}", path.display())),
         };
+        let target = read(&candidate.root)?;
+        let installed = read(&checkout.root)?;
         let same = if path.file_name().is_some_and(|name| name == "package.json") {
             inputs(installed.as_deref())? == inputs(target.as_deref())?
         } else {

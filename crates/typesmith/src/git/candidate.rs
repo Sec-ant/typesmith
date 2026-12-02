@@ -10,6 +10,7 @@ use super::{Repository, checked, command, git_path, line, run, with_input};
 
 pub(crate) enum GitMerge {
     Conflict(Vec<PathBuf>),
+    Submodule(PathBuf),
     Ready { tree: String },
 }
 
@@ -173,7 +174,20 @@ impl Repository {
         let tree = std::str::from_utf8(oid)
             .map_err(|error| error.to_string())?
             .to_owned();
-        let merged_paths = run(isolated(dest).args(["ls-tree", "-r", "--name-only", "-z", &tree]))?;
+        let entries = run(isolated(dest).args(["ls-tree", "-r", "-z", &tree]))?;
+        let mut merged_paths = Vec::new();
+        for entry in entries.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
+            let separator = entry
+                .iter()
+                .position(|b| *b == b'\t')
+                .ok_or("invalid Git tree entry")?;
+            let path = &entry[separator + 1..];
+            if entry.starts_with(b"160000 commit ") {
+                return Ok(GitMerge::Submodule(git_path(path)?.to_owned()));
+            }
+            merged_paths.extend_from_slice(path);
+            merged_paths.push(0);
+        }
         check_drivers(isolated(dest), &tree, &merged_paths)?;
         let commit = line(isolated(dest).args([
             "-c",

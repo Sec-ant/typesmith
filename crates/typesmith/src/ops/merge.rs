@@ -54,6 +54,14 @@ pub fn merge(options: &MergeOptions) -> Result<MergeOutcome, String> {
     let scratch = engine::scratch(&source.root)?;
     let base_tree = match source.candidate(&options.ours, &options.theirs, scratch.path())? {
         GitMerge::Conflict(paths) => return Ok(MergeOutcome::Conflicted { paths }),
+        GitMerge::Submodule(path) => {
+            return Ok(MergeOutcome::Incompatible {
+                reason: format!(
+                    "{} is a Git submodule; initialize submodules on the merged checkout and run repair there",
+                    path.display()
+                ),
+            });
+        }
         GitMerge::Ready { tree } => tree,
     };
     let candidate = Repository::open(scratch.path(), "HEAD")?;

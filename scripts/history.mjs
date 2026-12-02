@@ -29,7 +29,7 @@ const cap = name => {
 };
 const window = cap('window'), sample = cap('sample'), fileLimit = cap('file-limit');
 const repo = path.resolve(values.repo);
-const run = (args, env = process.env) => spawnSync('git', ['--no-optional-locks', '-C', repo, ...args], {
+const run = (args, env = process.env) => spawnSync('git', ['--no-lazy-fetch', '--no-optional-locks', '-C', repo, ...args], {
   encoding: 'utf8', maxBuffer: 128 * 1024 * 1024, env,
 });
 function git(...args) {
@@ -149,7 +149,7 @@ try {
         }
       }
       if (hits.length) {
-        const tree = run(['merge-tree', '--write-tree', left, right], mergeEnv);
+        const tree = run(['merge-tree', '--write-tree', left, right], { ...mergeEnv, GIT_ATTR_SOURCE: left });
         const exactCleanTree = tree.status === 0 && tree.stdout.split('\n')[0] === git('rev-parse', merge + '^{tree}').trim();
         summary.candidates.push({ merge, left, right, base, exactCleanTree, hits });
       }

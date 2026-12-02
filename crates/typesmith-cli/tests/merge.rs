@@ -252,3 +252,71 @@ fn candidate_honors_the_first_parents_union_merge_driver() {
         b"ours\ntopic\n"
     );
 }
+
+#[test]
+#[ignore = "requires TSRS; just replay supplies the pinned executable"]
+fn merge_requires_an_initialized_checkout_to_check_submodule_sources() {
+    let temp = tempfile::tempdir().unwrap();
+    let submodule = temp.path().join("module-source");
+    fs::create_dir(&submodule).unwrap();
+    git(&submodule, &["init", "-qb", "main"]);
+    fs::write(
+        submodule.join("bad.ts"),
+        "export const bad: number = 'not a number';\n",
+    )
+    .unwrap();
+    commit(&submodule, "publish TypeScript source");
+    let root = temp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-qb", "ours"]);
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{"compilerOptions":{"types":[],"lib":["es5"]},"include":["*.ts","sub/**/*.ts"]}"#,
+    )
+    .unwrap();
+    fs::write(root.join("app.ts"), "export {};\n").unwrap();
+    git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            "--",
+            submodule.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    commit(&root, "track submodule sources");
+    git(&root, &["switch", "-qc", "topic"]);
+    fs::write(root.join("topic.txt"), "topic\n").unwrap();
+    commit(&root, "add topic note");
+    git(&root, &["switch", "-q", "ours"]);
+    fs::write(root.join("ours.txt"), "ours\n").unwrap();
+    commit(&root, "add mainline note");
+    let checker = std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into());
+    let actual = Command::new(&checker)
+        .current_dir(&root)
+        .args([
+            "--noEmit",
+            "--pretty",
+            "false",
+            "--project",
+            "tsconfig.json",
+        ])
+        .output()
+        .unwrap();
+    let diagnostics = String::from_utf8_lossy(&actual.stdout);
+    assert!(
+        !actual.status.success()
+            && diagnostics.contains("sub/bad.ts")
+            && diagnostics.contains("TS2322"),
+        "{actual:?}"
+    );
+    let output = merge(&root, &["--write-tree", "--json"], &checker, 1);
+    let outcome: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outcome["status"], "incompatible");
+    assert!(outcome["reason"].as_str().unwrap().contains("submodule"));
+    assert!(outcome["tree"].is_null());
+}

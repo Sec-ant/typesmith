@@ -14,7 +14,7 @@ fn git(root: &Path, args: &[&str]) {
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
-            "user.name=TypeSmith test",
+            "user.name=Typesmith test",
             "-c",
             "user.email=test@example.invalid",
             "-c",
