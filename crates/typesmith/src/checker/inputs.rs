@@ -34,6 +34,11 @@ pub(super) fn external(executable: &Path, root: &Path, project: &Path) -> Result
     let mut saw_reason = false;
     for line in trace.lines() {
         if let Some(reason) = line.strip_prefix("   ") {
+            if reason.starts_with("File is CommonJS module because ")
+                || reason.starts_with("File is ECMAScript module because ")
+            {
+                continue;
+            }
             if external
                 && !(reason.starts_with("Library referenced via '")
                     || (reason.starts_with("Library '")
