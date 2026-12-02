@@ -1,13 +1,100 @@
+mod arguments;
+mod calls;
 mod properties;
 
 use std::{collections::BTreeSet, ops::Range, path::Path};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{ImportDeclarationSpecifier, Statement};
+use oxc_ast::ast::{Expression, ImportDeclarationSpecifier, Statement};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 
 use crate::model::Diagnostic;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Primitive {
+    String,
+    Number,
+    Boolean,
+    BigInt,
+    Symbol,
+    Undefined,
+}
+
+impl Primitive {
+    /// Only expressions whose scalar value follows directly from the syntax.
+    pub(super) fn of_literal(value: &Expression<'_>) -> Option<Self> {
+        match value {
+            Expression::StringLiteral(_) => Some(Self::String),
+            Expression::NumericLiteral(_) => Some(Self::Number),
+            Expression::BooleanLiteral(_) => Some(Self::Boolean),
+            Expression::BigIntLiteral(_) => Some(Self::BigInt),
+            Expression::UnaryExpression(op) => match (op.operator.as_str(), &op.argument) {
+                ("+" | "-", Expression::NumericLiteral(_)) => Some(Self::Number),
+                ("-", Expression::BigIntLiteral(_)) => Some(Self::BigInt),
+                ("void", Expression::NumericLiteral(_)) => Some(Self::Undefined),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ArgumentWrapper {
+    pub(super) position: usize,
+    pub(super) property: String,
+    pub(super) primitive: Primitive,
+}
+
+pub(super) fn argument_wrapper(
+    path: &Path,
+    before: &str,
+    after: &str,
+    export: &str,
+) -> Option<ArgumentWrapper> {
+    arguments::infer(path, before, after, export)
+}
+
+/// A direct value call bound to one explicit named import.
+pub(super) struct ImportedCall {
+    pub(super) module: String,
+    pub(super) imported: String,
+    pub(super) local: String,
+    pub(super) span: Range<usize>,
+    pub(super) statement: Range<usize>,
+    callee: Range<usize>,
+    pub(super) arguments: Vec<CallArgument>,
+}
+
+pub(super) struct CallArgument {
+    pub(super) span: Range<usize>,
+    pub(super) primitive: Option<Primitive>,
+    pub(super) wrapped: Option<(String, Range<usize>)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CallLocation {
+    Callee,
+    Argument(usize),
+}
+
+impl ImportedCall {
+    pub(super) fn location(&self, source: &str, diagnostic: &Diagnostic) -> Option<CallLocation> {
+        let offset = byte_offset(source, diagnostic.line?, diagnostic.column?)?;
+        if self.callee.contains(&offset) {
+            return Some(CallLocation::Callee);
+        }
+        self.arguments
+            .iter()
+            .position(|arg| arg.span.start == offset)
+            .map(CallLocation::Argument)
+    }
+}
+
+pub(super) fn imported_calls(path: &Path, source: &str) -> Vec<ImportedCall> {
+    calls::scan(path, source)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Binding {

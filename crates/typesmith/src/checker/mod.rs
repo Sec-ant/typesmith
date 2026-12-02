@@ -3,6 +3,9 @@
 use crate::model::Diagnostic;
 mod inputs;
 mod project;
+mod rename;
+mod solution;
+pub(super) use rename::{Site, symbol_edit};
 mod trace;
 
 use project::ProjectConfig;
@@ -47,6 +50,14 @@ pub(super) fn check(
     project: &Path,
 ) -> Result<Vec<Diagnostic>, String> {
     Ok(run_check(executable, root, project)?.1)
+}
+
+pub(super) fn build(
+    executable: &Path,
+    root: &Path,
+    project: &Path,
+) -> Result<Vec<Diagnostic>, String> {
+    solution::run(executable, root, project)
 }
 
 fn command(executable: &Path, root: &Path, project: &Path) -> Command {

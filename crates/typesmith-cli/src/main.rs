@@ -23,7 +23,13 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Check a project and report its compiler diagnostics.
-    Validate(ProjectArgs),
+    Validate {
+        /// Build project references with their noCheck settings. Writes configured declarations, JavaScript and build info.
+        #[arg(long)]
+        build: bool,
+        #[command(flatten)]
+        options: ProjectArgs,
+    },
     /// Diagnose a committed merge and preview a verified repair.
     Repair {
         /// Revision to inspect. It must name the checked-out commit.
@@ -80,20 +86,21 @@ impl Command {
     fn json(&self) -> bool {
         match self {
             Self::Repair { options, .. } | Self::Merge { options, .. } => options.input.json,
-            Self::Validate(args) => args.json,
+            Self::Validate { options, .. } => options.json,
         }
     }
 
     fn run(&self) -> Result<ExitCode, String> {
         let directory = std::env::current_dir().map_err(|e| e.to_string())?;
         match self {
-            Self::Validate(args) => {
+            Self::Validate { options, build } => {
                 let outcome = validate(&ValidateOptions {
                     directory,
-                    project: args.project.clone(),
-                    checker: args.checker.clone(),
+                    project: options.project.clone(),
+                    checker: options.checker.clone(),
+                    build: *build,
                 })?;
-                output::validation(&outcome, args.json)
+                output::validation(&outcome, options.json)
             }
             Self::Repair {
                 revision,

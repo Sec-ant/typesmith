@@ -14,6 +14,9 @@ pub struct ValidateOptions {
     pub project: PathBuf,
     /// TSRS executable name on PATH, or a path relative to the working directory.
     pub checker: PathBuf,
+    /// Build this project and its references, emitting the configured compiler outputs.
+    /// The default checks a single project's roots without emitting files.
+    pub build: bool,
 }
 
 impl Default for ValidateOptions {
@@ -22,11 +25,12 @@ impl Default for ValidateOptions {
             directory: ".".into(),
             project: "tsconfig.json".into(),
             checker: "tsrs".into(),
+            build: false,
         }
     }
 }
 
-/// Result of checking the root files selected by one TypeScript project.
+/// Result of checking a TypeScript project or building its reference graph.
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ValidateOutcome {
@@ -40,6 +44,7 @@ pub enum ValidateOutcome {
 }
 
 /// Type-check the selected project. The directory may be outside a Git repository.
+/// In build mode, TSRS traverses project references and writes configured compiler outputs.
 ///
 /// Configuration and checker failures return an error. A completed check with type
 /// errors returns an invalid outcome containing the compiler's diagnostics.
@@ -69,11 +74,12 @@ pub fn validate(options: &ValidateOptions) -> Result<ValidateOutcome, String> {
     } else {
         project
     };
-    let mut diagnostics = checker::check(
-        &executable,
-        &root,
-        project.strip_prefix(&root).unwrap_or(&project),
-    )?;
+    let project = project.strip_prefix(&root).unwrap_or(&project);
+    let mut diagnostics = if options.build {
+        checker::build(&executable, &root, project)?
+    } else {
+        checker::check(&executable, &root, project)?
+    };
     if diagnostics.is_empty() {
         Ok(ValidateOutcome::Valid)
     } else {
