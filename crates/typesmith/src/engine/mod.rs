@@ -84,9 +84,9 @@ pub(super) fn verify(
                 "the selected project imports sources outside the isolated Git tree".into(),
             );
         }
-        if let Some(reason) = environment::untracked_input(
-            executable, &repo.root, project, &repo.root, &untracked, None,
-        )? {
+        if let Some(reason) =
+            environment::untracked_input(executable, &repo.root, project, &repo.root, &untracked)?
+        {
             return unresolved(&reason);
         }
         return Ok(RepairOutcome::Clean);
@@ -169,19 +169,14 @@ pub(super) fn verify(
     )? {
         return unresolved(&reason);
     }
-    if let Some(reason) = environment::untracked_input(
-        executable,
-        preview,
-        project,
-        &repo.root,
-        &untracked,
-        scratch.as_ref(),
-    )? {
+    if let Some(reason) =
+        environment::untracked_input(executable, preview, project, &repo.root, &untracked)?
+    {
         return unresolved(&reason);
     }
     let patch = patch::unified(&edits);
     if target == Target::Worktree {
-        apply::verified(repo, project, &edits)?;
+        apply::verified(repo, project, &edits, &untracked)?;
     }
     Ok(RepairOutcome::Repaired {
         patch,

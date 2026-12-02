@@ -20,7 +20,7 @@ impl MergePolicy {
         // Only these scalar settings affect rename detection or normalization.
         // Git's own parser handles boolean aliases, numeric limits, and precedence
         // between the diff.* and merge.* settings.
-        let keys = r"^(merge\.(default|renames|renamelimit|directoryrenames|renormalize|(text|binary|union|set|unset|unspecified)\.(driver|name|recursive))|diff\.(renames|renamelimit)|core\.autocrlf|filter\.(unset|unspecified)\.(clean|smudge|process|required))$";
+        let keys = r"^(merge\.(default|renames|renamelimit|directoryrenames|renormalize|(text|binary|union|set|unset|unspecified)\.(driver|name|recursive))|diff\.(renames|renamelimit)|core\.(autocrlf|eol)|filter\.(unset|unspecified)\.(clean|smudge|process|required))$";
         let output = command(root)
             // GIT_CONFIG overrides only the config subcommand, not a normal merge.
             .env_remove("GIT_CONFIG")
@@ -81,6 +81,17 @@ impl MergePolicy {
                 Some(value) => format!("{key}={value}"),
                 None => key.to_owned(),
             });
+        }
+    }
+
+    /// Store checkout conversions locally so subsequent add and checkout-index agree.
+    pub(super) fn configure_clone(&self, clone: &mut Command) {
+        for key in ["core.autocrlf", "core.eol"] {
+            if let Some(value) = self.options.get(key) {
+                clone
+                    .arg("--config")
+                    .arg(format!("{key}={}", value.as_deref().unwrap_or("true")));
+            }
         }
     }
 

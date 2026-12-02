@@ -45,7 +45,7 @@ if (!config || config.errors.length) process.exit(3);
 process.stdout.write(JSON.stringify([...reads]));
 "#;
 
-pub(super) fn config_inputs(
+fn compiler_reads(
     executable: &Path,
     root: &Path,
     project: &Path,
@@ -114,4 +114,67 @@ pub(super) fn config_inputs(
     } else {
         Ok(None)
     }
+}
+
+// A regular UTF-8 file with no escape and no extends token has no parent.
+// Requiring its exact physical path also defers any linked config to the compiler.
+fn plain_config(path: &Path) -> Result<Option<String>, String> {
+    if !path.is_file() || path.canonicalize().map_err(|e| e.to_string())? != path {
+        return Ok(None);
+    }
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(String::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.contains(['\\', '\0'])))
+}
+
+pub(super) fn config_inputs(
+    executable: &Path,
+    root: &Path,
+    project: &Path,
+) -> Result<Option<BTreeSet<PathBuf>>, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let selected = root.join(project);
+    let plain = plain_config(&selected)?;
+    if plain
+        .as_deref()
+        .is_some_and(|config| !config.contains("extends"))
+    {
+        return Ok(Some([selected].into()));
+    }
+    if let Some(reads) = compiler_reads(executable, &root, project)? {
+        return Ok(Some(reads));
+    }
+
+    // A CLI-only wrapper can certify one literal, explicitly named .json parent.
+    // Leave package lookup, escaping, links, arrays and further inheritance to a compiler API.
+    let Some(text) = plain.filter(|config| config.matches("extends").count() == 1) else {
+        return Ok(None);
+    };
+    let Ok(config) = json5::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+    else {
+        return Ok(None);
+    };
+    let Some(relative) = config["extends"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("./"))
+    else {
+        return Ok(None);
+    };
+    if !relative.ends_with(".json")
+        || !relative.split('/').all(|p| {
+            !matches!(p, "" | "." | "..")
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        })
+    {
+        return Ok(None);
+    }
+    let parent = selected
+        .parent()
+        .expect("project has a directory")
+        .join(relative);
+    Ok(plain_config(&parent)?
+        .filter(|config| !config.contains("extends"))
+        .map(|_| [selected, parent].into()))
 }

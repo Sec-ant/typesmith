@@ -236,6 +236,31 @@ fn configured_filters_with_names_resembling_attribute_states_are_reported() {
 }
 
 #[test]
+fn an_unversioned_ident_attribute_cannot_certify_an_export() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-qb", "ours"]);
+    fs::write(root.join("app.ts"), "export const tag = '$Id$';").unwrap();
+    commit(root, "track a file with a Git identity marker");
+    git(root, &["branch", "topic"]);
+    fs::create_dir_all(root.join(".git/info")).unwrap();
+    fs::write(root.join(".git/info/attributes"), "app.ts ident\n").unwrap();
+    let out = merge(
+        root,
+        &["--write-tree", "--json"],
+        OsStr::new("unavailable-checker"),
+        2,
+    );
+    let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("checkout attributes")
+    );
+}
+
+#[test]
 #[ignore = "requires the selected compiler"]
 fn merge_renormalization_honors_the_sources_autocrlf() {
     let temp = tempfile::tempdir().unwrap();
@@ -264,4 +289,96 @@ fn merge_renormalization_honors_the_sources_autocrlf() {
         git(root, &["show", &format!("{tree}:lines.txt")]),
         b"ONE\ntwo\nTHREE\n"
     );
+}
+
+#[test]
+#[ignore = "requires the selected compiler"]
+fn unchanged_crlf_installation_inputs_survive_the_candidate_checkout() {
+    let checker = std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into());
+    for (setting, value, attributes) in [
+        ("core.autocrlf", "true", ""),
+        ("core.eol", "crlf", "package-lock.json text\n"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        git(root, &["init", "-qb", "ours"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        git(root, &["config", setting, value]);
+        fs::write(root.join(".gitattributes"), attributes).unwrap();
+        fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+        fs::write(root.join("tsconfig.json"), "{}").unwrap();
+        fs::write(root.join("app.ts"), "export {};").unwrap();
+        fs::write(root.join("package-lock.json"), b"{}\r\n").unwrap();
+        commit(root, "track the normalized lockfile");
+        git(root, &["switch", "-qc", "topic"]);
+        fs::write(root.join("notes.txt"), "topic").unwrap();
+        commit(root, "add a topic note");
+        git(root, &["switch", "-q", "ours"]);
+        fs::create_dir(root.join("node_modules")).unwrap();
+        assert_eq!(git(root, &["show", "HEAD:package-lock.json"]), b"{}\n");
+        assert_eq!(fs::read(root.join("package-lock.json")).unwrap(), b"{}\r\n");
+        let expected = git(root, &["merge-tree", "--write-tree", "ours", "topic"]);
+        assert_eq!(merge(root, &["--write-tree"], &checker, 0).stdout, expected);
+    }
+}
+
+#[test]
+#[ignore = "requires the selected compiler"]
+fn exports_only_edits_that_a_new_git_checkout_reproduces() {
+    let checker = std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into());
+    let old = "import { ready } from './old'; export const value = ready;\n";
+    for (module, ident, exportable) in [
+        ("$Id$", true, false),
+        #[cfg(unix)]
+        ("$Id: release $", true, false),
+        ("$Id$", false, true),
+        ("new", true, true),
+    ] {
+        let new = old.replace("./old", &format!("./{module}"));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        git(root, &["init", "-qb", "ours"]);
+        git(root, &["config", "core.autocrlf", "false"]);
+        let attribute = if ident { "ident" } else { "-ident" };
+        fs::write(
+            root.join(".gitattributes"),
+            format!("consumer.ts {attribute}\n"),
+        )
+        .unwrap();
+        fs::write(root.join("tsconfig.json"), r#"{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","types":[],"lib":["es5"]}}"#).unwrap();
+        fs::write(root.join("old.ts"), "export const ready = 1;").unwrap();
+        fs::write(root.join("peer.ts"), old).unwrap();
+        commit(root, "publish the provider and a peer");
+        git(root, &["switch", "-qc", "topic"]);
+        fs::write(root.join("consumer.ts"), old).unwrap();
+        commit(root, "add a consumer");
+        git(root, &["switch", "-q", "ours"]);
+        git(root, &["mv", "old.ts", &format!("{module}.ts")]);
+        fs::write(root.join("peer.ts"), &new).unwrap();
+        commit(root, "rename the provider and migrate its peer");
+        if !exportable {
+            let out = merge(root, &["--write-tree", "--json"], &checker, 2);
+            let error: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Git checkout changes the verified contents of consumer.ts")
+            );
+            assert!(out.stdout.is_empty());
+        } else {
+            let out = merge(root, &["--write-tree"], &checker, 0);
+            let tree = std::str::from_utf8(&out.stdout).unwrap().trim();
+            git(root, &["read-tree", "--reset", "-u", tree]);
+            assert_eq!(fs::read(root.join("consumer.ts")).unwrap(), new.as_bytes());
+            assert!(
+                support::command(&checker)
+                    .current_dir(root)
+                    .args(["--project", "tsconfig.json", "--noEmit"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
 }

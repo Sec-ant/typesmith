@@ -62,42 +62,6 @@ fn mirror(root: &Path, destination: &Path, start: &Path, dependencies: bool) -> 
     Ok(())
 }
 
-/// Remove Git's untracked paths from a disposable mirror without following links.
-pub(super) fn omit_untracked(
-    mirror: &TempDir,
-    paths: &std::collections::BTreeSet<PathBuf>,
-) -> Result<(), String> {
-    let root = mirror.path().canonicalize().map_err(|e| e.to_string())?;
-    for relative in paths {
-        if !crate::git::safe_relative(relative) {
-            return Err(format!("invalid untracked path: {}", relative.display()));
-        }
-        let path = root.join(relative);
-        let parent = path.parent().expect("nonempty relative path");
-        if parent.canonicalize().map_err(|e| at(parent, e))? != parent {
-            return Err(format!(
-                "untracked path has a symlink ancestor: {}",
-                relative.display()
-            ));
-        }
-        let kind = fs::symlink_metadata(&path)
-            .map_err(|e| at(&path, e))?
-            .file_type();
-        #[cfg(windows)]
-        if std::os::windows::fs::FileTypeExt::is_symlink_dir(&kind) {
-            fs::remove_dir(&path).map_err(|e| at(&path, e))?;
-            continue;
-        }
-        if kind.is_dir() {
-            fs::remove_dir_all(&path)
-        } else {
-            fs::remove_file(&path)
-        }
-        .map_err(|e| at(&path, e))?;
-    }
-    Ok(())
-}
-
 /// Find installation roots corresponding to directories in the actual Git candidate.
 pub(super) fn installations(source: &Path, destination: &Path) -> Result<Vec<PathBuf>, String> {
     let mut dirs = Vec::new();
@@ -201,7 +165,12 @@ fn copy_link(source: &Path, copy: &Path, root: &Path, destination: &Path) -> io:
                         .expect("ancestor of link target");
                     break physical.join(suffix);
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
                     ancestor = ancestor.parent().ok_or(error)?;
                 }
                 Err(error) => return Err(error),
@@ -236,31 +205,6 @@ pub(super) fn replace(root: &Path, path: &Path, content: &str) -> Result<(), Str
         Ok(())
     };
     write().map_err(|error| format!("replace {}: {error}", path.display()))
-}
-
-#[cfg(test)]
-#[test]
-fn omitting_an_untracked_directory_link_preserves_its_target() {
-    let mirror = tempfile::tempdir().unwrap();
-    let external = tempfile::tempdir().unwrap();
-    fs::write(external.path().join("tracked.ts"), "source").unwrap();
-    let link = PathBuf::from("untracked");
-    #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(external.path(), mirror.path().join(&link)).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(external.path(), mirror.path().join(&link)).unwrap();
-
-    omit_untracked(&mirror, &[link.clone()].into()).unwrap();
-    assert_eq!(
-        fs::symlink_metadata(mirror.path().join(link))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::NotFound
-    );
-    assert_eq!(
-        fs::read(external.path().join("tracked.ts")).unwrap(),
-        b"source"
-    );
 }
 
 #[cfg(all(test, unix))]
@@ -348,8 +292,20 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::write(enclosing.path().join("shared.ts"), b"shared").unwrap();
         symlink("../shared.ts", root.join("dep.ts")).unwrap();
+        symlink("../shared.ts/child", root.join("dangling")).unwrap();
         let preview = copy_tree(&root).unwrap();
         assert_eq!(fs::read(preview.path().join("dep.ts")).unwrap(), b"shared");
+        assert!(
+            fs::symlink_metadata(preview.path().join("dangling"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::metadata(preview.path().join("dangling"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotADirectory
+        );
         assert!(replace(preview.path(), Path::new("dep.ts"), "changed").is_err());
     }
 

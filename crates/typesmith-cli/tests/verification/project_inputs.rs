@@ -351,3 +351,75 @@ fn cli_only_checker_verifies_local_inheritance_and_declines_a_live_absolute_refe
     let reason = rejection_reason(&run_custom(), 1, "unresolved");
     assert!(reason.contains("untracked"), "{reason}");
 }
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires TSRS; just replay supplies the pinned executable"]
+fn a_new_untracked_source_during_verification_blocks_worktree_publication() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let template = "export const settings = {\n  a: 1,\n  b: 2,\n  c: 3,\n  d: 4,\n};\n";
+    project(
+        &root,
+        r#"{"compilerOptions":{"lib":["es5"],"types":[]},"include":["*.ts"]}"#,
+        &[("entry.ts", template)],
+    );
+    commit(
+        &root,
+        "add the default at the start",
+        &[("entry.ts", &template.replace("  a:", "  policy: {},\n  a:"))],
+    );
+    git(&root, &["switch", "-q", "topic"]);
+    commit(
+        &root,
+        "add the same default at the end",
+        &[("entry.ts", &template.replace("};", "  policy: {},\n};"))],
+    );
+    merge_topic(&root);
+    let before = fs::read(root.join("entry.ts")).unwrap();
+    let wrapper = root.join(".git/cli-checker");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+if [ ! -d .git ] && [ -f entry.ts ] && [ "$(grep -c 'policy:' entry.ts)" = 1 ]; then
+  printf '%s\n' "export const generated: number = 'invalid';" > "$LIVE_ROOT/extra.ts"
+fi
+exec "$COMPILER_FOR_TEST" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = support::command(env!("CARGO_BIN_EXE_typesmith"))
+        .current_dir(&root)
+        .env("LIVE_ROOT", &root)
+        .env("COMPILER_FOR_TEST", checker())
+        .args(["repair", "--write", "--json", "--checker"])
+        .arg(wrapper)
+        .output()
+        .unwrap();
+    let reason = rejection_reason(&result, 2, "error");
+    assert!(
+        reason.contains("untracked") && reason.contains("extra.ts"),
+        "{reason}"
+    );
+    let live = std::process::Command::new(checker())
+        .current_dir(&root)
+        .args([
+            "--project",
+            "tsconfig.json",
+            "--noEmit",
+            "--pretty",
+            "false",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !live.status.success()
+            && String::from_utf8_lossy(&live.stdout)
+                .lines()
+                .any(|line| line.starts_with("extra.ts(") && line.contains("TS2322")),
+        "{live:?}"
+    );
+    assert_eq!(fs::read(root.join("entry.ts")).unwrap(), before);
+}

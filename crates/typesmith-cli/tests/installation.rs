@@ -110,6 +110,15 @@ fn a_directory_with_a_patch_suffix_is_not_an_installation_policy() {
     let root = temp.path();
     fs::create_dir(root.join("notes.patch")).unwrap();
     fs::write(root.join("notes.patch/index.txt"), "notes").unwrap();
+    #[cfg(unix)]
+    {
+        fs::write(
+            root.join(".gitignore"),
+            "node_modules/\n.npmrc\nmissing.patch\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("absent-patch", root.join("missing.patch")).unwrap();
+    }
     fs::write(root.join("app.ts"), "export {};").unwrap();
     commit(root, "track notes beside the installation");
     git(root, &["branch", "topic"]);
@@ -120,4 +129,27 @@ fn a_directory_with_a_patch_suffix_is_not_an_installation_policy() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_manifest_resolves_file_dependencies_from_its_logical_location() {
+    let temp = prepare_repo("{}");
+    let root = temp.path();
+    fs::create_dir(root.join("meta")).unwrap();
+    fs::create_dir(root.join("vendor")).unwrap();
+    fs::rename(root.join("package.json"), root.join("meta/manifest.json")).unwrap();
+    fs::write(
+        root.join("meta/manifest.json"),
+        r#"{"dependencies":{"api":"file:vendor/api.tgz"}}"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("meta/manifest.json", root.join("package.json")).unwrap();
+    fs::write(root.join("vendor/api.tgz"), b"original archive").unwrap();
+    commit(root, "use a linked manifest to install a local archive");
+    git(root, &["switch", "-qc", "topic"]);
+    fs::write(root.join("vendor/api.tgz"), b"replacement archive").unwrap();
+    commit(root, "replace the archive without changing the manifest");
+    git(root, &["switch", "-q", "ours"]);
+    check_input(root, "file:vendor/api.tgz");
 }

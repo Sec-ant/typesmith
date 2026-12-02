@@ -56,7 +56,7 @@ pub(super) fn parse_diagnostics(text: &str, root: &Path) -> Result<Vec<Diagnosti
     Ok(diagnostics)
 }
 
-pub(super) fn parse_header(line: &str, root: &Path) -> Option<Diagnostic> {
+fn parse_header(line: &str, root: &Path) -> Option<Diagnostic> {
     let parse = |file, line, column, body: &str| {
         let (code, message) = body.split_once(": ")?;
         Some(Diagnostic {

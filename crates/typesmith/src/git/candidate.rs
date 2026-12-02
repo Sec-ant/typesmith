@@ -60,6 +60,11 @@ fn check_drivers(
         "--stdin",
         "-z",
         "filter",
+        "text",
+        "crlf",
+        "eol",
+        "ident",
+        "working-tree-encoding",
     ]);
     // Reading an existing commit never invokes a merge driver. Its checkout
     // filters still have to reproduce the tracked file contents.
@@ -79,8 +84,12 @@ fn check_drivers(
         let value = fields.next().ok_or("missing Git attribute value")?;
         if name == b"merge" {
             policy.check_driver(value)?;
-        } else {
+        } else if name == b"filter" {
             policy.check_filter(value)?;
+        } else {
+            // Built-in checkout conversions are safe only if the clone and the
+            // caller select the same attributes for this path.
+            continue;
         }
         if matches!(value, b"unspecified" | b"unset")
             || (name == b"merge" && matches!(value, b"set" | b"text" | b"union" | b"binary"))
@@ -120,19 +129,21 @@ fn clone_directory(path: &Path) -> std::borrow::Cow<'_, std::ffi::OsStr> {
     path.as_os_str().into()
 }
 
-fn clone_into(source: &Path, dest: &Path) -> Result<(), String> {
-    run(isolated(source)
-        .args([
-            "clone",
-            "--template=",
-            "--quiet",
-            "--local",
-            "--shared",
-            "--no-checkout",
-            "--no-tags",
-            "--single-branch",
-            "--",
-        ])
+fn clone_into(source: &Path, dest: &Path, policy: &MergePolicy) -> Result<(), String> {
+    let mut clone = isolated(source);
+    clone.args([
+        "clone",
+        "--template=",
+        "--quiet",
+        "--local",
+        "--shared",
+        "--no-checkout",
+        "--no-tags",
+        "--single-branch",
+    ]);
+    policy.configure_clone(&mut clone);
+    run(clone
+        .arg("--")
         .arg(clone_directory(source))
         .arg(clone_directory(dest)))?;
     Ok(())
@@ -170,7 +181,7 @@ fn check_driver_config(
     let effective = check_drivers(command(source), revision, paths, policy)?;
     if check_drivers(isolated(dest), revision, paths, policy)? != effective {
         return Err(
-            "local Git attributes differ from the versioned merge or filter attributes".into(),
+            "local Git attributes differ from the versioned merge or checkout attributes".into(),
         );
     }
     Ok(())
@@ -231,18 +242,64 @@ fn tree_paths(dest: &Path, tree: &str) -> Result<TreePaths, String> {
     Ok(TreePaths::Files(paths))
 }
 
+fn stage_checked_files(candidate: &Path, files: &[PathBuf]) -> Result<(), String> {
+    let mut paths = Vec::new();
+    for path in files {
+        if !super::safe_relative(path) {
+            return Err(format!("invalid candidate edit path: {}", path.display()));
+        }
+        paths.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        paths.push(0);
+    }
+    with_input(
+        isolated(candidate).args([
+            "add",
+            "--update",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ]),
+        &paths,
+    )?;
+    // Exercise Git's actual smudge/encoding conversion on the staged blobs:
+    // e.g. ident can change a module specifier when the tree is checked out.
+    let fresh = tempfile::tempdir_in(candidate).map_err(|e| e.to_string())?;
+    let mut prefix = std::ffi::OsString::from("--prefix=");
+    prefix.push(
+        fresh
+            .path()
+            .file_name()
+            .expect("temporary directory has a name"),
+    );
+    prefix.push("/");
+    with_input(
+        isolated(candidate)
+            .args(["checkout-index", "-z", "--stdin"])
+            .arg(prefix),
+        &paths,
+    )?;
+    for path in files {
+        let read = |root: &Path| {
+            std::fs::read(root.join(path)).map_err(|e| format!("read {}: {e}", path.display()))
+        };
+        if read(fresh.path())? != read(candidate)? {
+            return Err(format!(
+                "Git checkout changes the verified contents of {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Repository {
     pub(crate) fn checkout_revision(&self, revision: &str, dest: &Path) -> Result<(), String> {
         let commit = commit_id(&self.root, revision)?;
-        clone_into(&self.root, dest)?;
+        let policy = MergePolicy::read(&self.root, false)?;
+        clone_into(&self.root, dest, &policy)?;
         match tree_paths(dest, &commit)? {
-            TreePaths::Files(paths) => check_driver_config(
-                &self.root,
-                dest,
-                &commit,
-                &paths,
-                &MergePolicy::read(&self.root, false)?,
-            )?,
+            TreePaths::Files(paths) => {
+                check_driver_config(&self.root, dest, &commit, &paths, &policy)?
+            }
             TreePaths::Submodule(path) => {
                 return Err(format!(
                     "the donor revision needs an initialized Git submodule at {}",
@@ -271,7 +328,7 @@ impl Repository {
             &right,
         ]))?);
         let policy = MergePolicy::read(&self.root, true)?;
-        clone_into(&self.root, dest)?;
+        clone_into(&self.root, dest, &policy)?;
         for revision in [&left, &right] {
             check_driver_config(&self.root, dest, revision, &paths, &policy)?;
         }
@@ -344,23 +401,7 @@ impl Repository {
         files: &[PathBuf],
     ) -> Result<String, String> {
         if !files.is_empty() {
-            let mut paths = Vec::new();
-            for path in files {
-                if !super::safe_relative(path) {
-                    return Err(format!("invalid candidate edit path: {}", path.display()));
-                }
-                paths.extend_from_slice(path.as_os_str().as_encoded_bytes());
-                paths.push(0);
-            }
-            with_input(
-                isolated(candidate).args([
-                    "add",
-                    "--update",
-                    "--pathspec-from-file=-",
-                    "--pathspec-file-nul",
-                ]),
-                &paths,
-            )?;
+            stage_checked_files(candidate, files)?;
         }
         let tree = line(isolated(candidate).arg("write-tree"))?;
         // --local omits objects already borrowed from the caller through the

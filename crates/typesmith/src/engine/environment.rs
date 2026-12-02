@@ -120,11 +120,54 @@ fn changed_local_package(
     manifests: &BTreeSet<PathBuf>,
     changed: &BTreeSet<PathBuf>,
 ) -> Result<Option<String>, String> {
-    for (manifest, content) in candidate.sources(
+    // Git stores a symlink as link text. npm reads its target, but resolves
+    // relative file: specs at the directory containing the logical manifest.
+    let mut targets = Vec::new();
+    for manifest in manifests {
+        let file = candidate.root.join(manifest);
+        match fs::symlink_metadata(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("inspect {}: {e}", manifest.display())),
+            Ok(_) => {}
+        }
+        let target = match file.canonicalize() {
+            Ok(target) if target.starts_with(&candidate.root) => target,
+            Ok(_) => {
+                return Ok(Some(format!(
+                    "{} points outside the candidate",
+                    manifest.display()
+                )));
+            }
+            Err(e) => {
+                return Ok(Some(format!(
+                    "cannot verify {} in the candidate: {e}",
+                    manifest.display()
+                )));
+            }
+        };
+        targets.push((
+            manifest,
+            target
+                .strip_prefix(&candidate.root)
+                .expect("in-tree manifest")
+                .to_owned(),
+        ));
+    }
+    let contents = candidate.sources(
         &candidate.head,
-        &manifests.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
-    )? {
-        let json: serde_json::Value = serde_json::from_str(&content)
+        &targets
+            .iter()
+            .map(|(_, target)| target.as_path())
+            .collect::<Vec<_>>(),
+    )?;
+    for (manifest, target) in targets {
+        let Some(content) = contents.get(&target) else {
+            return Ok(Some(format!(
+                "{} does not resolve to a tracked manifest",
+                manifest.display()
+            )));
+        };
+        let json: serde_json::Value = serde_json::from_str(content)
             .map_err(|e| format!("read {}: {e}", manifest.display()))?;
         for section in [
             "dependencies",
@@ -201,12 +244,19 @@ pub(super) fn prepare(
         for entry in fs::read_dir(checkout.root.join(directory)).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let path = directory.join(entry.file_name());
-            if installation_file(&path)
-                && fs::metadata(entry.path())
-                    .map_err(|e| format!("inspect {}: {e}", path.display()))?
-                    .is_file()
-            {
-                policies.insert(path);
+            if installation_file(&path) {
+                match fs::metadata(entry.path()) {
+                    Ok(metadata) if metadata.is_file() => {
+                        policies.insert(path);
+                    }
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(e) => return Err(format!("inspect {}: {e}", path.display())),
+                }
             }
         }
     }
@@ -252,12 +302,8 @@ pub(super) fn isolated_config(
     project: &Path,
     live_checkout: &Path,
 ) -> Result<Option<String>, String> {
-    if local_inheritance(root, project)? {
-        return Ok(None);
-    }
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
-    let Some(inputs) = checker::config_inputs(executable, &root, project)? else {
-        return Ok(Some("cannot verify isolated configuration: this checker does not expose its config reads and the extends chain is not entirely relative to the isolated checkout".into()));
+    let Some(inputs) = checker::config_inputs(executable, root, project)? else {
+        return Ok(Some("cannot verify isolated configuration: this checker does not expose its config reads for this inheritance chain".into()));
     };
     for input in inputs {
         if input.starts_with(live_checkout)
@@ -292,14 +338,13 @@ pub(super) fn prepare_history(
 }
 
 /// Check both compiled sources and the inputs used by the compiler to expand the
-/// project. An edits mirror can be consumed after all other checker runs finish.
+/// project.
 pub(super) fn untracked_input(
     executable: &Path,
     root: &Path,
     project: &Path,
     origin: &Path,
     untracked: &BTreeSet<PathBuf>,
-    mirror: Option<&tempfile::TempDir>,
 ) -> Result<Option<String>, String> {
     if untracked.is_empty() {
         return Ok(None);
@@ -328,107 +373,17 @@ pub(super) fn untracked_input(
         return Ok(reason(manifest));
     }
 
-    // A JSON/JSONC key can use a Unicode escape. If its spelling could be
-    // escaped (or the config is UTF-16), defer to the compiler as well.
-    let bytes =
-        fs::read(root.join(project)).map_err(|e| format!("read {}: {e}", project.display()))?;
-    if std::str::from_utf8(&bytes)
-        .is_ok_and(|text| !text.contains("extends") && !text.contains('\\') && !text.contains('\0'))
-    {
-        return Ok(None);
-    }
-    if let Some(inputs) = checker::config_inputs(executable, origin, project)? {
-        for file in inputs {
-            for path in std::iter::once(file.clone()).chain(file.canonicalize().ok()) {
-                if let Ok(relative) = path.strip_prefix(origin)
-                    && let Some(input) = relative.ancestors().find(|part| untracked.contains(*part))
-                {
-                    return Ok(reason(input));
-                }
-            }
-        }
-        return Ok(None);
-    }
-    let owned;
-    let mirror = match mirror {
-        Some(mirror) => mirror,
-        None => {
-            owned = snapshot::copy_tree(root)?;
-            &owned
-        }
+    let Some(inputs) = checker::config_inputs(executable, origin, project)? else {
+        return Ok(Some("cannot verify untracked configuration inputs: this checker does not expose its config reads for this inheritance chain".into()));
     };
-    if !local_inheritance(mirror.path(), project)? {
-        return Ok(Some("cannot verify untracked configuration inputs: this checker does not expose its config reads and the extends chain is not entirely relative to the mirror".into()));
-    }
-    let before: serde_json::Value = checker::configuration(executable, mirror.path(), project)?;
-    snapshot::omit_untracked(mirror, untracked)?;
-    Ok(
-        checker::configuration_change(executable, mirror.path(), project, &before)?.map(|error| {
-            format!("the selected project's configuration requires an untracked input: {error}")
-        }),
-    )
-}
-
-// The CLI-only fallback can prove a relative config chain within the disposable
-// tree. An absolute or package reference could continue to read the live checkout.
-fn local_inheritance(root: &Path, project: &Path) -> Result<bool, String> {
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
-    let mut pending = vec![root.join(project)];
-    let mut seen = BTreeSet::new();
-    while let Some(path) = pending.pop() {
-        // TypeScript resolves the next extends from the link's logical name.
-        // Let the compiler report its actual reads when any path component is linked.
-        for part in path.ancestors().take_while(|part| *part != root) {
-            if fs::symlink_metadata(part)
-                .map_err(|e| e.to_string())?
-                .is_symlink()
+    for file in inputs {
+        for path in std::iter::once(file.clone()).chain(file.canonicalize().ok()) {
+            if let Ok(relative) = path.strip_prefix(origin)
+                && let Some(input) = relative.ancestors().find(|part| untracked.contains(*part))
             {
-                return Ok(false);
+                return Ok(reason(input));
             }
-        }
-        let path = path.canonicalize().map_err(|e| e.to_string())?;
-        if !path.starts_with(&root) {
-            return Ok(false);
-        }
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        let bytes = fs::read(&path).map_err(|e| e.to_string())?;
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return Ok(false);
-        };
-        let Ok(config) = json5::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
-        else {
-            return Ok(false);
-        };
-        let Some(extends) = config.get("extends") else {
-            continue;
-        };
-        for item in extends
-            .as_array()
-            .map_or(std::slice::from_ref(extends), Vec::as_slice)
-        {
-            let Some(relative) = item.as_str() else {
-                return Ok(false);
-            };
-            if !matches!(
-                Path::new(relative).components().next(),
-                Some(std::path::Component::CurDir | std::path::Component::ParentDir)
-            ) {
-                return Ok(false);
-            }
-            let base = path.parent().expect("config file has a directory");
-            let exact = base.join(relative);
-            let json = base.join(format!("{relative}.json"));
-            let matches: Vec<_> = [exact, json]
-                .into_iter()
-                .filter(|path| path.is_file())
-                .collect();
-            if matches.len() != 1 {
-                return Ok(false);
-            }
-            pending.extend(matches);
         }
     }
-    Ok(true)
+    Ok(None)
 }

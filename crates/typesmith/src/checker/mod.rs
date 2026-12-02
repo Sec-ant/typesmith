@@ -2,7 +2,7 @@
 
 use crate::model::Diagnostic;
 mod diagnostics;
-use diagnostics::{parse_diagnostics, parse_header, repeats_error};
+use diagnostics::{parse_diagnostics, repeats_error};
 mod inputs;
 mod project;
 mod protocol;
@@ -102,66 +102,14 @@ fn expand(executable: &Path, root: &Path, project: &Path) -> Result<Output, Stri
     )
 }
 
-pub(super) fn configuration<T: serde::de::DeserializeOwned>(
-    executable: &Path,
-    root: &Path,
-    project: &Path,
-) -> Result<T, String> {
+fn checked_config(executable: &Path, root: &Path, project: &Path) -> Result<ProjectConfig, String> {
     let expanded = expand(executable, root, project)?;
     if !expanded.status.success() || !expanded.stderr.is_empty() {
         return Err(failure(&expanded));
     }
-    serde_json::from_slice(&expanded.stdout).map_err(|error| {
+    let config: ProjectConfig = serde_json::from_slice(&expanded.stdout).map_err(|error| {
         format!("expected a JSON project configuration from tsrs --showConfig: {error}")
-    })
-}
-
-/// Return the change reported by the compiler when potential config inputs have
-/// been removed. A failed process or an unrecognized response remains an error.
-pub(super) fn configuration_change(
-    executable: &Path,
-    root: &Path,
-    project: &Path,
-    previous: &serde_json::Value,
-) -> Result<Option<String>, String> {
-    let reported = |process: &Output| -> Result<Option<String>, String> {
-        if !process.stderr.is_empty() || !matches!(process.status.code(), Some(0..=2)) {
-            return Err(failure(process));
-        }
-        if process.status.success() {
-            return Ok(None);
-        }
-        String::from_utf8_lossy(&process.stdout)
-            .lines()
-            .find(|line| parse_header(line, root).is_some())
-            .map(|line| Some(line.to_owned()))
-            .ok_or_else(|| failure(process))
-    };
-    let expanded = expand(executable, root, project)?;
-    if let Some(error) = reported(&expanded)? {
-        return Ok(Some(error));
-    }
-    let parsed: ProjectConfig =
-        serde_json::from_slice(&expanded.stdout).map_err(|e| e.to_string())?;
-    if let Err(error) = parsed.checkable(project) {
-        return Ok(Some(error));
-    }
-    // --showConfig can succeed despite an unreadable nested extends target,
-    // including when every option it supplied has already been overridden.
-    let list = list_output(executable, root, project, false)?;
-    if let Some(error) = reported(&list)? {
-        return Ok(Some(error));
-    }
-    let text = std::str::from_utf8(&list.stdout).map_err(|e| e.to_string())?;
-    program_files(root, text)?;
-    let updated: serde_json::Value =
-        serde_json::from_slice(&expanded.stdout).map_err(|e| e.to_string())?;
-    Ok((previous != &updated).then(|| "the expanded configuration changed".into()))
-}
-
-fn checked_config(executable: &Path, root: &Path, project: &Path) -> Result<ProjectConfig, String> {
-    // A solution config can return status 0 without checking its references.
-    let config: ProjectConfig = configuration(executable, root, project)?;
+    })?;
     config.checkable(project)?;
     Ok(config)
 }
@@ -385,30 +333,6 @@ fn failure(output: &Output) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn unchanged_options_require_a_valid_successful_program_listing() {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let checker = root.join("checker");
-        let project = Path::new("tsconfig.json");
-        let expanded = serde_json::json!({"files":["entry.ts"],"compilerOptions":{}});
-        fs::write(root.join(project), expanded.to_string()).unwrap();
-        fs::write(root.join("entry.ts"), "").unwrap();
-        fs::write(&checker, "#!/bin/sh\nfor arg do case \"$arg\" in --showConfig) cat tsconfig.json; exit 0;; --listFilesOnly) cat listing; exit 0;; esac; done\nexit 1\n").unwrap();
-        fs::set_permissions(&checker, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(root.join("listing"), "file listing unavailable\n").unwrap();
-        assert!(configuration_change(&checker, root, project, &expanded).is_err());
-        fs::write(root.join("listing"), "entry.ts\n").unwrap();
-        assert_eq!(
-            configuration_change(&checker, root, project, &expanded).unwrap(),
-            None
-        );
-    }
 
     #[test]
     fn projects_with_references_must_select_their_own_roots() {

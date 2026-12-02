@@ -169,6 +169,69 @@ fn an_unrelated_tracked_file_preserves_the_donors_directory_target() {
 #[test]
 #[ignore = "requires pinned TSRS and Node"]
 fn an_argument_adapter_cannot_retarget_its_implementations_imports() {
+    verify_implementation_import(false);
+}
+
+#[test]
+#[ignore = "requires pinned TSRS and Node"]
+fn an_argument_adapter_cannot_retarget_a_transitive_helpers_imports() {
+    verify_implementation_import(true);
+}
+
+#[test]
+#[ignore = "requires pinned TSRS"]
+fn an_erased_type_import_and_argument_adapter_can_be_repaired_together() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let config = r#"{"compilerOptions":{"strict":true,"module":"ESNext","moduleResolution":"bundler","verbatimModuleSyntax":true,"noEmit":true,"types":[],"lib":["esnext"]}}"#;
+    let old = "export function save(input:string|{path:string}) {const value=typeof input==='string'?input:input.path; return value.length;}";
+    let new = "export function save({path:value}:{path:string}) {return value.length;}";
+    let contract = "export interface Job {name:string;}";
+    let type_import = "import type {Job} from './old'; export type Task=Job;";
+    let peer = "import {save} from './api'; save('seed');";
+    let client =
+        format!("{type_import}\nimport {{save}} from './api'; export const result=save('new');");
+    project(
+        root,
+        config,
+        &[
+            ("api.ts", old),
+            ("old.ts", contract),
+            ("peer.ts", peer),
+            ("type-peer.ts", type_import),
+        ],
+    );
+    git(root, &["mv", "old.ts", "new.ts"]);
+    commit(
+        root,
+        "migrate the type and wrap existing calls",
+        &[
+            ("api.ts", new),
+            ("peer.ts", &peer.replace("'seed'", "{path:'seed'}")),
+            ("type-peer.ts", &type_import.replace("./old", "./new")),
+        ],
+    );
+    passing_compiler(root);
+    git(root, &["switch", "-q", "topic"]);
+    commit(
+        root,
+        "introduce a type import and new call",
+        &[("client.ts", &client)],
+    );
+    passing_compiler(root);
+    merge_topic(root);
+    let out = typesmith(root, &["repair", "--write"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("client.ts")).unwrap(),
+        client
+            .replace("./old", "./new")
+            .replace("'new'", "{ path: 'new' }")
+    );
+    passing_compiler(root);
+}
+
+fn verify_implementation_import(transitive: bool) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let config = r#"{"compilerOptions":{"strict":true,"module":"NodeNext","allowImportingTsExtensions":true,"noEmit":true,"types":[],"lib":["esnext"]}}"#;
@@ -178,13 +241,24 @@ fn an_argument_adapter_cannot_retarget_its_implementations_imports() {
     let imports = "import {run,flag} from './a.ts'; export {run,flag};";
     let peer = "import {save} from './facade.ts'; save('seed');";
     let client = "import {save} from './facade.ts'; export const result=save('new');";
+    let helper = "import {run} from './a.ts'; export {run};";
+    let endpoint = if transitive { "./layer.ts" } else { "./a.ts" };
+    let old = old.replace("./a.ts", endpoint);
+    let new = new.replace("./a.ts", endpoint);
+    let (changed_file, original, merged) = if transitive {
+        ("helper.ts", helper, helper)
+    } else {
+        ("facade.ts", old.as_str(), new.as_str())
+    };
     project(
         root,
         config,
         &[
             ("package.json", r#"{"type":"module"}"#),
             ("a.ts", &format!("{a} export const flag=true;")),
-            ("facade.ts", old),
+            ("facade.ts", &old),
+            ("layer.ts", "export {run} from './helper.ts';"),
+            ("helper.ts", helper),
             ("imports.ts", imports),
             ("peer.ts", peer),
         ],
@@ -198,7 +272,7 @@ fn an_argument_adapter_cannot_retarget_its_implementations_imports() {
                 "b.ts",
                 "export function run(s:string){return -1;} export const flag=true;",
             ),
-            ("facade.ts", new),
+            ("facade.ts", &new),
             ("imports.ts", &imports.replace("./a.ts", "./b.ts")),
             ("peer.ts", &peer.replace("'seed'", "{path:'seed'}")),
         ],
@@ -210,7 +284,7 @@ fn an_argument_adapter_cannot_retarget_its_implementations_imports() {
         "introduce both consumers",
         &[
             ("client.ts", client),
-            ("facade.ts", &old.replace("{run}", "{run,flag}")),
+            (changed_file, &original.replacen("{run}", "{run,flag}", 1)),
         ],
     );
     passing_compiler(root);
@@ -222,14 +296,22 @@ fn an_argument_adapter_cannot_retarget_its_implementations_imports() {
         report["reason"]
             .as_str()
             .unwrap()
-            .contains("change a runtime import in the adapted provider facade.ts"),
+            .contains("runtime import"),
         "{report}"
     );
+    let mut codes: Vec<_> = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_u64().unwrap())
+        .collect();
+    codes.sort();
+    assert_eq!(codes, [2305, 2345]);
     assert_eq!(fs::read_to_string(root.join("client.ts")).unwrap(), client);
     // Both versions type-check. The imported dependency determines which
     // value the wrapped call returns for the exact same argument.
-    let facade = new.replace("{run}", "{run,flag}");
-    assert_eq!(fs::read_to_string(root.join("facade.ts")).unwrap(), facade);
+    let stale = merged.replacen("{run}", "{run,flag}", 1);
+    assert_eq!(fs::read_to_string(root.join(changed_file)).unwrap(), stale);
     fs::write(
         root.join("client.ts"),
         client.replace("'new'", "{path:'new'}"),
@@ -237,11 +319,11 @@ fn an_argument_adapter_cannot_retarget_its_implementations_imports() {
     .unwrap();
     let observe = |provider: &str| {
         let resolved = if provider == "./a.ts" {
-            facade.replace("{run,flag}", "{run}")
+            stale.replace("{run,flag}", "{run}")
         } else {
-            facade.replace("./a.ts", provider)
+            stale.replace("./a.ts", provider)
         };
-        fs::write(root.join("facade.ts"), resolved).unwrap();
+        fs::write(root.join(changed_file), resolved).unwrap();
         passing_compiler(root);
         let out = Command::new("node")
             .current_dir(root)

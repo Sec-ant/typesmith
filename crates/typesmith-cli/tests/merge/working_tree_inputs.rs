@@ -203,6 +203,22 @@ fn an_absolute_config_in_the_live_worktree_cannot_certify_an_exported_tree() {
     rejects_live_config(|root| root.join("base.json"));
 }
 
+#[cfg(unix)]
+#[test]
+#[ignore = "requires a TypeScript checker; just replay supplies TSRS"]
+fn a_backslash_in_extends_uses_the_compilers_actual_config_reads() {
+    rejects_live_config(|root| {
+        fs::create_dir(root.join("settings")).unwrap();
+        fs::write(root.join(r"settings\base.json"), "{}").unwrap();
+        fs::write(
+            root.join("settings/base.json"),
+            serde_json::json!({"extends":root.join("base.json")}).to_string(),
+        )
+        .unwrap();
+        r"./settings\base.json".into()
+    });
+}
+
 fn rejects_live_config(
     inherited_config: impl FnOnce(&std::path::Path) -> std::path::PathBuf,
 ) -> tempfile::TempDir {

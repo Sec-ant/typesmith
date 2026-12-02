@@ -1,6 +1,10 @@
 //! Stage every edit, then publish files by same-directory atomic replacement.
 
-use std::{fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use tempfile::TempPath;
 
@@ -104,7 +108,12 @@ fn publish(root: &Path, staged: Vec<Staged<'_>>) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn verified(repo: &Repository, project: &Path, edits: &Edits) -> Result<(), String> {
+pub(super) fn verified(
+    repo: &Repository,
+    project: &Path,
+    edits: &Edits,
+    untracked: &BTreeSet<PathBuf>,
+) -> Result<(), String> {
     // The kernel releases the advisory lock on close or process exit. Keep the
     // pathname stable so all writers, including a waiting writer, lock the same inode.
     let lock = fs::File::options()
@@ -121,6 +130,16 @@ pub(super) fn verified(repo: &Repository, project: &Path, edits: &Edits) -> Resu
     if let Some(path) = repo.dirty_input(project)? {
         return Err(format!(
             "tracked input {} changed during verification. Rerun repair.",
+            path.display()
+        ));
+    }
+    if let Some(path) = repo
+        .untracked_files()?
+        .symmetric_difference(untracked)
+        .next()
+    {
+        return Err(format!(
+            "untracked path {} changed during verification. Rerun repair.",
             path.display()
         ));
     }

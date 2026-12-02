@@ -58,14 +58,10 @@ pub(super) fn verify(
     }
     let mut by_parent = BTreeMap::<&str, Vec<&Migration>>::new();
     let mut queries = BTreeSet::new();
-    let mut changed_runtime_imports = BTreeSet::new();
     let executes_import = |migration: &Migration| {
         !migration.values.is_empty() || (verbatim_module_syntax && !migration.declaration_type_only)
     };
     for migration in &evidence.migrations {
-        if executes_import(migration) {
-            changed_runtime_imports.insert(&migration.consumer);
-        }
         by_parent
             .entry(&migration.donor)
             .or_default()
@@ -75,14 +71,6 @@ pub(super) fn verify(
     let mut expected = BTreeSet::new();
     let mut calls = BTreeMap::new();
     for binding in &evidence.bindings {
-        // The declaration still has the same body, but a helper it calls can now
-        // come from a different implementation after composing the import edit.
-        if changed_runtime_imports.contains(&binding.provider) {
-            return Ok(Some(format!(
-                "the composed edits change a runtime import in the adapted provider {}",
-                binding.provider.display()
-            )));
-        }
         if !evidence
             .migrations
             .iter()
@@ -118,6 +106,14 @@ pub(super) fn verify(
                 file.display()
             )));
         }
+    }
+    // Re-resolving a call proves its direct binding. Helpers loaded by that
+    // declaration (including dynamic loads) can still execute a changed import.
+    if !evidence.bindings.is_empty() && evidence.migrations.iter().any(executes_import) {
+        return Ok(Some(
+            "cannot verify that the runtime import migration is independent of the adapted call"
+                .into(),
+        ));
     }
     let mut final_exports = BTreeMap::new();
     for (parent, proposed) in by_parent {

@@ -30,7 +30,7 @@ All commands default to the current directory’s `tsconfig.json`. For `validate
 | `repair` or `merge`, default or `--diff` | Print a verified unified diff and exit 0. A clean project prints nothing. An unresolved result exits 1. A merge diff is relative to Git’s candidate tree. |
 | `repair --check` or `merge --check` | Exit 0 when the selected project is clean. A required edit, unresolved types, a Git conflict or incompatible installation inputs exit 1. |
 | `repair --write` | Apply all verified edits to working-tree files and keep the index intact. |
-| `merge --write-tree` | Store the verified full tree in the repository’s Git object database and print its ID. The caller’s HEAD, index and worktree stay intact. |
+| `merge --write-tree` | Check that Git reproduces each edited file byte for byte on checkout, then store the verified tree and print its ID. The caller’s HEAD, index and worktree stay intact. |
 
 Use `repair --write` when you have exclusive edit access to the target files. Typesmith coordinates its own writers. An editor or formatter that saves a file between the final comparison and the atomic rename can lose that save. Use `--diff` when other programs may be writing. If a later file fails and Typesmith detects a change during rollback, it leaves the changed file in place and reports the path to the original backup.
 
@@ -44,6 +44,8 @@ Use `--json` for a structured outcome on stdout. A rejected candidate can includ
 | TS1117, duplicate object-literal key | The same object in each parent contains the key exactly once. All merged occurrences use the same supported inert value. Removing later definitions must preserve the first insertion position and value. Spreads, computed members, accessors and effectful expressions require a developer’s decision. |
 | Stale names after a symbol rename | TSRS must reproduce one parent's entire change by renaming a single declaration in the common ancestor. The language server must bind every changed use to the same declaration in the selected project. Overlapping reference projects, uncertain runtime exports and untraceable object properties retain diagnostics. Renaming back must recover the original source bytes. |
 | TS2345, a scalar literal passed to a record parameter | The provider used to extract the same value from either a scalar or a named property. One parent moved that extraction into the parameter and updated a real caller. Typesmith can wrap a new scalar argument when it resolves to that function in the same scope. A competing JavaScript implementation or a package mapping to a different runtime target leaves the call unresolved. |
+
+An argument conversion can be combined with a duplicate-key repair or an import migration erased from JavaScript. If the same repair also changes a runtime import, Typesmith returns all diagnostics and leaves the files untouched. The imported code may be a dependency of the adapted function.
 
 Typesmith checks the selected project after applying the full edit set in isolation. An ambiguous new import, conflicting property values, a missing required argument or other unsupported diagnostics leave the project unresolved. Typesmith’s evidence covers the configured project and the proposed source edits. Run the project’s runtime tests and any downstream checks required by the change.
 
