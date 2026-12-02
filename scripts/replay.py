@@ -88,6 +88,11 @@ def migrations():
         {"api.ts": "export const label = 'sample';\n", "new.ts": provider, "existing.ts": after},
         {"reader.ts": before}, 2305, {"reader.ts": after})
 
+    yield "changed return type", Case(
+        {**common, "api.ts": provider, "existing.ts": before},
+        {"api.ts": None, "new.ts": "export function read() { return 1; }\n", "existing.ts": after},
+        {"reader.ts": before.replace("const value =", "const value: string =")}, 2307, {})
+
     base_object = "export const state = {\n  first: 1,\n  second: 2,\n  third: 3,\n  fourth: 4,\n};\n"
     yield "duplicate key", Case(
         {**common, "state.ts": base_object},
