@@ -1,5 +1,4 @@
 //! Evidence-based repair of TypeScript imports after a Git merge.
-#![warn(missing_docs)]
 
 mod checker;
 mod git;

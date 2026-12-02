@@ -8,7 +8,7 @@ use oxc_span::SourceType;
 use crate::model::Diagnostic;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Binding {
+struct Binding {
     name: String,
     local: String,
     type_only: bool,
@@ -56,11 +56,12 @@ impl Import {
 }
 
 fn byte_offset(source: &str, line: usize, column: usize) -> Option<usize> {
+    let mut lines = source.split_inclusive('\n');
     let mut start = 0;
-    let text = source.split_inclusive('\n').nth(line.checked_sub(1)?)?;
-    for before in source.split_inclusive('\n').take(line - 1) {
-        start += before.len();
+    for _ in 0..line.checked_sub(1)? {
+        start += lines.next()?.len();
     }
+    let text = lines.next()?;
     let mut units = column.checked_sub(1)?;
     for (pos, ch) in text.char_indices() {
         if units == 0 {

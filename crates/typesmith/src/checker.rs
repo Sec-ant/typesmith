@@ -10,8 +10,6 @@ use std::process::{Command, Output};
 struct ProjectConfig {
     #[serde(default)]
     files: Vec<PathBuf>,
-    #[serde(default)]
-    references: Vec<serde::de::IgnoredAny>,
     compiler_options: OutputOptions,
 }
 
@@ -20,6 +18,26 @@ struct ProjectConfig {
 struct OutputOptions {
     generate_trace: Option<String>,
     generate_cpu_profile: Option<String>,
+}
+
+impl ProjectConfig {
+    fn checkable(&self, project: &Path) -> Result<(), String> {
+        if self.files.is_empty() {
+            return Err(format!(
+                "{} selects no root files; use --project to select a tsconfig with source files",
+                project.display()
+            ));
+        }
+        if self.compiler_options.generate_trace.is_some()
+            || self.compiler_options.generate_cpu_profile.is_some()
+        {
+            return Err(format!(
+                "{} enables compiler trace or CPU profile output; select a project without these file outputs",
+                project.display()
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn check(
@@ -55,26 +73,7 @@ pub(super) fn check(
     let config: ProjectConfig = serde_json::from_slice(&expanded.stdout).map_err(|error| {
         format!("expected a JSON project configuration from tsrs --showConfig: {error}")
     })?;
-    if !config.references.is_empty() {
-        return Err(format!(
-            "{} has project references; select a leaf tsconfig with --project",
-            project.display()
-        ));
-    }
-    if config.files.is_empty() {
-        return Err(format!(
-            "{} selects no root files; select a leaf tsconfig with --project",
-            project.display()
-        ));
-    }
-    if config.compiler_options.generate_trace.is_some()
-        || config.compiler_options.generate_cpu_profile.is_some()
-    {
-        return Err(format!(
-            "{} enables compiler trace or CPU profile output; select a project without these file outputs",
-            project.display()
-        ));
-    }
+    config.checkable(project)?;
     let scratch =
         tempfile::tempdir().map_err(|error| format!("create checker scratch: {error}"))?;
     // --noEmit alone still writes (and reuses) .tsbuildinfo for composite projects.
@@ -164,6 +163,20 @@ fn parse_header(line: &str, root: &Path) -> Option<Diagnostic> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projects_with_references_must_select_their_own_roots() {
+        let path = Path::new("tsconfig.json");
+        let project = |files: &[&str]| {
+            serde_json::from_value::<ProjectConfig>(serde_json::json!({
+                "files": files, "compilerOptions": {}, "references": [{"path":"./lib"}]
+            }))
+            .unwrap()
+            .checkable(path)
+        };
+        assert!(project(&["app.ts"]).is_ok());
+        assert!(project(&[]).is_err());
+    }
 
     #[test]
     fn preserves_global_errors_and_chained_messages() {
