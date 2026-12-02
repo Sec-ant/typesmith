@@ -376,6 +376,16 @@ fn local_inheritance(root: &Path, project: &Path) -> Result<bool, String> {
     let mut pending = vec![root.join(project)];
     let mut seen = BTreeSet::new();
     while let Some(path) = pending.pop() {
+        // TypeScript resolves the next extends from the link's logical name.
+        // Let the compiler report its actual reads when any path component is linked.
+        for part in path.ancestors().take_while(|part| *part != root) {
+            if fs::symlink_metadata(part)
+                .map_err(|e| e.to_string())?
+                .is_symlink()
+            {
+                return Ok(false);
+            }
+        }
         let path = path.canonicalize().map_err(|e| e.to_string())?;
         if !path.starts_with(&root) {
             return Ok(false);

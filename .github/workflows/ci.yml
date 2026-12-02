@@ -40,7 +40,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
-      - run: cargo test --workspace --all-targets --locked
+      - run: cargo test --workspace --all-targets --locked --no-fail-fast
         env:
           git_index_file: ${{ runner.temp }}/typesmith-absent-parent/index
 

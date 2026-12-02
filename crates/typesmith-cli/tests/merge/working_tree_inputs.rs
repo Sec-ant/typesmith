@@ -200,6 +200,12 @@ fn merge_requires_an_initialized_checkout_to_check_submodule_sources() {
 #[test]
 #[ignore = "requires a TypeScript checker; just replay supplies TSRS"]
 fn an_absolute_config_in_the_live_worktree_cannot_certify_an_exported_tree() {
+    rejects_live_config(|root| root.join("base.json"));
+}
+
+fn rejects_live_config(
+    inherited_config: impl FnOnce(&std::path::Path) -> std::path::PathBuf,
+) -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let checker = std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into());
@@ -220,7 +226,7 @@ fn an_absolute_config_in_the_live_worktree_cannot_certify_an_exported_tree() {
     fs::write(
         root.join("tsconfig.json"),
         serde_json::json!({
-            "extends":root.join("base.json"),"files":["entry.ts"]
+            "extends":inherited_config(&root),"files":["entry.ts"]
         })
         .to_string(),
     )
@@ -257,6 +263,7 @@ fn an_absolute_config_in_the_live_worktree_cannot_certify_an_exported_tree() {
         "{report}"
     );
 
+    git(&root, &["switch", "-qc", "actual"]);
     git(
         &root,
         &["merge", "--no-ff", "-qm", "actual checkout", "topic"],
@@ -264,6 +271,7 @@ fn an_absolute_config_in_the_live_worktree_cannot_certify_an_exported_tree() {
     let actual = oracle();
     assert!(!actual.status.success());
     assert!(String::from_utf8(actual.stdout).unwrap().contains("TS7006"));
+    temp
 }
 
 #[test]
@@ -310,6 +318,63 @@ fn a_package_config_in_the_prepared_installation_can_certify_an_exported_tree() 
     commit(root, "describe settings");
     let candidate = merge(root, &["--write-tree", "--json"], &checker, 0);
     let report: serde_json::Value = serde_json::from_slice(&candidate.stdout).unwrap();
+    assert_eq!(report["result"]["status"], "clean", "{report}");
+    assert!(report["tree"].is_string(), "{report}");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires a TypeScript checker; just replay supplies TSRS"]
+fn a_linked_config_resolves_its_next_extends_from_the_logical_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = rejects_live_config(|root| {
+        for dir in ["alias", "real"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink("../real/config.json", root.join("alias/config.json")).unwrap();
+        fs::write(
+            root.join("real/config.json"),
+            r#"{"extends":"./base.json"}"#,
+        )
+        .unwrap();
+        fs::write(root.join("real/base.json"), "{}").unwrap();
+        fs::write(
+            root.join("alias/base.json"),
+            serde_json::json!({"extends":root.join("base.json")}).to_string(),
+        )
+        .unwrap();
+        "./alias/config.json".into()
+    });
+    let root = temp.path().canonicalize().unwrap();
+    let checker = std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into());
+    git(&root, &["switch", "-q", "ours"]);
+    let wrapper = root.join(".git/cli-checker");
+    fs::write(&wrapper, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo custom; exit 0; fi\nexec \"${TSRS_BIN:-tsrs}\" \"$@\"\n").unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let output = merge(&root, &["--write-tree", "--json"], wrapper.as_os_str(), 1);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["result"]["status"], "unresolved", "{report}");
+    assert!(
+        report["tree"].is_null()
+            && report["result"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("does not expose its config reads"),
+        "{report}"
+    );
+    fs::write(
+        root.join("alias/base.json"),
+        r#"{"extends":"../base.json"}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("entry.ts"),
+        "export function id(value: string) { return value; }",
+    )
+    .unwrap();
+    commit(&root, "use candidate settings and annotate the parameter");
+    let output = merge(&root, &["--write-tree", "--json"], &checker, 0);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["result"]["status"], "clean", "{report}");
     assert!(report["tree"].is_string(), "{report}");
 }

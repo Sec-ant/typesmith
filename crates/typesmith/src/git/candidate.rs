@@ -97,6 +97,29 @@ fn check_drivers(
     Ok(attrs)
 }
 
+// Git appends paths such as "/.git/HEAD" to clone arguments. Windows only
+// accepts those separators in ordinary DOS/UNC paths, not the verbatim format
+// returned by canonicalize(). Keep Unix path bytes and Windows names intact.
+fn clone_directory(path: &Path) -> std::borrow::Cow<'_, std::ffi::OsStr> {
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(component)) = path.components().next() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::path::Prefix;
+        let (marker, replacement) = match component.kind() {
+            Prefix::VerbatimDisk(_) => (r"\\?\", ""),
+            Prefix::VerbatimUNC(_, _) => (r"\\?\UNC\", r"\\"),
+            _ => return path.as_os_str().into(),
+        };
+        let name: Vec<_> = replacement
+            .encode_utf16()
+            .chain(path.as_os_str().encode_wide().skip(marker.len()))
+            .collect();
+        return OsString::from_wide(&name).into();
+    }
+    path.as_os_str().into()
+}
+
 fn clone_into(source: &Path, dest: &Path) -> Result<(), String> {
     run(isolated(source)
         .args([
@@ -110,9 +133,26 @@ fn clone_into(source: &Path, dest: &Path) -> Result<(), String> {
             "--single-branch",
             "--",
         ])
-        .arg(source)
-        .arg(dest))?;
+        .arg(clone_directory(source))
+        .arg(clone_directory(dest)))?;
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn formats_git_clone_arguments_for_drive_and_unc_directories() {
+    for (input, expected) in [
+        (r"\\?\C:\répo\space here", r"C:\répo\space here"),
+        (r"\\?\UNC\serveur\partage\répo", r"\\serveur\partage\répo"),
+        (r"C:\repo", r"C:\repo"),
+        (r"\\server\share\repo", r"\\server\share\repo"),
+        (r"\\?\Volume{abc}\repo", r"\\?\Volume{abc}\repo"),
+    ] {
+        assert_eq!(
+            clone_directory(Path::new(input)),
+            std::ffi::OsStr::new(expected)
+        );
+    }
 }
 
 fn checkout(dest: &Path, commit: &str) -> Result<(), String> {
