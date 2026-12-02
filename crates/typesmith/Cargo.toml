@@ -1,0 +1,26 @@
+[package]
+name = "es-typesmith"
+description = "Diagnose and repair TypeScript imports after a Git merge"
+readme = "../../README.md"
+repository.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "typesmith"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+oxc_allocator = "=0.102.0"
+oxc_ast = "=0.102.0"
+oxc_parser = { version = "=0.102.0", default-features = false }
+oxc_span = "=0.102.0"
+serde.workspace = true
+serde_json.workspace = true
+similar = "2"
+tempfile.workspace = true

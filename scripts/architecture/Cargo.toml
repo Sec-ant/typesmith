@@ -1,0 +1,15 @@
+[package]
+name = "typesmith-architecture"
+description = "Check the source dependencies of the TypeSmith workspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "visit"] }

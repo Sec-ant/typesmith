@@ -1,0 +1,25 @@
+[package]
+name = "typesmith-cli"
+description = "Command-line interface for repairing TypeScript merge regressions"
+repository.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "typesmith"
+path = "src/main.rs"
+doc = false
+
+[lints]
+workspace = true
+
+[dependencies]
+typesmith = { package = "es-typesmith", path = "../typesmith", version = "0.1.0" }
+clap = { version = "4", features = ["derive"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
