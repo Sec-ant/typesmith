@@ -1,28 +1,34 @@
 //! Run TSRS's native incremental solution builder across project references.
-use super::{command, failure, output, parse_diagnostics, parse_header};
+use super::{
+    command, failure, inherited_config_error, is_json, output, parse_diagnostics, repeats_error,
+};
 use crate::model::Diagnostic;
 use std::{path::Path, process::Command};
 
 fn build(executable: &Path, root: &Path, project: &Path) -> Command {
     let mut cmd = Command::new(executable);
-    cmd.current_dir(root).arg("--build").arg(project).args([
-        "--locale",
-        "en",
-        "--pretty",
-        "false",
-        "--traceResolution",
-        "false",
-        "--diagnostics",
-        "false",
-        "--extendedDiagnostics",
-        "false",
-        "--explainFiles",
-        "false",
-        "--listFiles",
-        "false",
-        "--listEmittedFiles",
-        "false",
-    ]);
+    cmd.current_dir(root)
+        .env_remove("PWD")
+        .arg("--build")
+        .arg(root.join(project))
+        .args([
+            "--locale",
+            "en",
+            "--pretty",
+            "false",
+            "--traceResolution",
+            "false",
+            "--diagnostics",
+            "false",
+            "--extendedDiagnostics",
+            "false",
+            "--explainFiles",
+            "false",
+            "--listFiles",
+            "false",
+            "--listEmittedFiles",
+            "false",
+        ]);
     cmd
 }
 
@@ -42,11 +48,7 @@ fn configuration_failed(
     }
     let ambiguous: Vec<_> = errors
         .iter()
-        .filter(|d| {
-            d.file.as_ref().is_none_or(|p| {
-                p == project || p.extension().is_some_and(|e| e == "json" || e == "jsonc")
-            })
-        })
+        .filter(|d| d.file.as_ref().is_none_or(|p| p == project || is_json(p)))
         .collect();
     if ambiguous.is_empty() {
         return Ok(false);
@@ -74,31 +76,26 @@ fn configuration_failed(
         if ambiguous.iter().any(|d| d.file.as_deref() == Some(config)) {
             return Ok(true);
         }
-        let listing = output(
-            command(executable, root, config).args([
-                "--listFilesOnly",
-                "--traceResolution",
-                "false",
-                "--explainFiles",
-                "false",
-            ]),
-            config,
-        )?;
-        if !listing.stderr.is_empty() || !matches!(listing.status.code(), Some(0..=2)) {
-            return Err(failure(&listing));
-        }
-        if !listing.status.success()
-            && String::from_utf8_lossy(&listing.stdout)
-                .lines()
-                .filter_map(|line| parse_header(line, root))
-                .any(|error| {
-                    ambiguous.iter().any(|d| {
-                        d.code == error.code
-                            && d.message.lines().next() == error.message.lines().next()
-                    })
-                })
-        {
+        if inherited_config_error(executable, root, config, errors)? {
             return Ok(true);
+        }
+        if ambiguous.iter().any(|d| d.file.is_none()) {
+            let listing = output(
+                command(executable, root, config).args([
+                    "--listFilesOnly",
+                    "--traceResolution",
+                    "false",
+                    "--explainFiles",
+                    "false",
+                ]),
+                config,
+            )?;
+            if !listing.stderr.is_empty() || !matches!(listing.status.code(), Some(0..=2)) {
+                return Err(failure(&listing));
+            }
+            if repeats_error(&listing, root, errors, true) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -109,6 +106,12 @@ pub(super) fn run(
     root: &Path,
     project: &Path,
 ) -> Result<Vec<Diagnostic>, String> {
+    if !project.as_os_str().as_encoded_bytes().ends_with(b".json") {
+        return Err(format!(
+            "native --build expects a directory or a config filename ending in .json: {}",
+            project.display()
+        ));
+    }
     let result = output(&mut build(executable, root, project), project)?;
     if !result.stderr.is_empty() || !matches!(result.status.code(), Some(0..=2)) {
         return Err(failure(&result));

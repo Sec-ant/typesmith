@@ -313,3 +313,143 @@ fn build_honors_no_check_and_rejects_empty_or_invalid_references() {
         assert!(String::from_utf8(failed.stderr).unwrap().contains(code));
     }
 }
+
+#[test]
+#[ignore = "requires TSRS; just replay supplies the pinned executable"]
+fn build_treats_a_config_name_beginning_with_a_dash_as_a_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("--project-options.json"),
+        r#"{"compilerOptions":{"noEmit":true,"types":[],"lib":["es5"]},"files":["source.ts"]}"#,
+    )
+    .unwrap();
+    fs::write(root.join("source.ts"), "const n: number = 'wrong';").unwrap();
+    let result = solution(root, "./--project-options.json");
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["diagnostics"][0]["code"], 2322);
+    fs::rename(
+        root.join("--project-options.json"),
+        root.join("settings.jsonc"),
+    )
+    .unwrap();
+    let result = solution(root, "settings.jsonc");
+    assert_eq!(result.status.code(), Some(2));
+    let error: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("ending in .json")
+    );
+    let options = ValidateOptions {
+        directory: root.to_owned(),
+        project: "settings.jsonc".into(),
+        build: false,
+        checker: std::env::var_os("TSRS_BIN")
+            .unwrap_or_else(|| "tsrs".into())
+            .into(),
+    };
+    assert!(
+        matches!(validate(&options).unwrap(), ValidateOutcome::Invalid { diagnostics } if diagnostics[0].code == 2322)
+    );
+}
+
+#[test]
+#[cfg(unix)]
+#[ignore = "requires TSRS; just replay supplies the pinned executable"]
+fn build_diagnostic_paths_open_from_a_symlinked_working_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("nested/work/project");
+    let shortcut = temp.path().join("shortcut");
+    fs::create_dir_all(&directory).unwrap();
+    std::os::unix::fs::symlink(&directory, &shortcut).unwrap();
+    fs::write(
+        directory.join("settings.json"),
+        r#"{"compilerOptions":{"lib":["es5"],"types":[],"noEmit":true},"files":["entry.ts"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        directory.join("entry.ts"),
+        "export const n: number = 'wrong';",
+    )
+    .unwrap();
+    let checker = std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into());
+    for build in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_typesmith"));
+        cmd.current_dir(&shortcut)
+            .env("PWD", &shortcut)
+            .arg("validate");
+        if build {
+            cmd.arg("--build");
+        }
+        let result = cmd
+            .args(["--project", "settings.json", "--json", "--checker"])
+            .arg(&checker)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let file = Path::new(report["diagnostics"][0]["file"].as_str().unwrap());
+        assert_eq!(file, Path::new("entry.ts"));
+        assert_eq!(
+            shortcut.join(file).canonicalize().unwrap(),
+            directory.join("entry.ts").canonicalize().unwrap()
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires TSRS; just replay supplies the pinned executable"]
+fn syntax_errors_in_json_source_and_inherited_config_have_distinct_exit_codes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let leaf = root.join("pkg");
+    fs::create_dir(&leaf).unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{"files":[],"references":[{"path":"pkg/config.json"}]}"#,
+    )
+    .unwrap();
+    fs::write(leaf.join("base.json"), r#"{"compilerOptions":{"resolveJsonModule":true,"module":"nodenext","types":[],"lib":["es5"]}}"#).unwrap();
+    fs::write(
+        leaf.join("config.json"),
+        r#"{"extends":"./base","files":["entry.ts","data.json"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        leaf.join("entry.ts"),
+        "import data from './data.json'; export const n = data.n;",
+    )
+    .unwrap();
+    fs::write(leaf.join("data.json"), r#"{"n": }"#).unwrap();
+    let checker = std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into());
+    for result in [solution(root, "."), run(&leaf, Path::new(&checker), true)] {
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stderr.is_empty());
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == 1328
+                    && Path::new(d["file"].as_str().unwrap()).ends_with("data.json"))
+        );
+    }
+    fs::write(
+        leaf.join("base.json"),
+        r#"{"compilerOptions":{ "module": }}"#,
+    )
+    .unwrap();
+    for result in [solution(root, "."), run(&leaf, Path::new(&checker), true)] {
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8(result.stderr)
+                .unwrap()
+                .contains("base.json")
+        );
+    }
+}

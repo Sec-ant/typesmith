@@ -63,6 +63,8 @@ pub(super) fn build(
 fn command(executable: &Path, root: &Path, project: &Path) -> Command {
     let mut cmd = Command::new(executable);
     cmd.current_dir(root)
+        // Use the actual cwd even when TMPDIR or the user's shell uses a symlink.
+        .env_remove("PWD")
         .arg("--project")
         .arg(project)
         .args(["--pretty", "false", "--locale", "en"]);
@@ -94,6 +96,63 @@ fn checked_config(executable: &Path, root: &Path, project: &Path) -> Result<Proj
     })?;
     config.checkable(project)?;
     Ok(config)
+}
+
+fn is_json(file: &Path) -> bool {
+    file.extension()
+        .is_some_and(|e| e == "json" || e == "jsonc")
+}
+
+fn repeats_error(list: &Output, root: &Path, errors: &[Diagnostic], global: bool) -> bool {
+    String::from_utf8_lossy(&list.stdout)
+        .lines()
+        .filter_map(|line| parse_header(line, root))
+        .any(|observed| {
+            observed.file.is_none() == global
+                && errors.iter().any(|d| {
+                    d.code == observed.code
+                        && d.file == observed.file
+                        && d.message.lines().next() == observed.message.lines().next()
+                })
+        })
+}
+
+// The compiler's source list also reports syntax errors in imported JSON.
+// An empty program inheriting the same config distinguishes settings (including
+// extends chains) from JSON modules even when the same file serves both roles.
+fn inherited_config_error(
+    exe: &Path,
+    root: &Path,
+    project: &Path,
+    errors: &[Diagnostic],
+) -> Result<bool, String> {
+    if !errors
+        .iter()
+        .any(|d| d.file.as_deref().is_some_and(is_json))
+    {
+        return Ok(false);
+    }
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let config = temp.path().join("project.json");
+    let extends = root.join(project);
+    let spec = serde_json::json!({"extends": extends.to_str().ok_or("non-UTF-8 project config path")?,
+        "compilerOptions":{"types":[]},"files":["empty.ts"],"include":[],"references":[]});
+    std::fs::write(&config, spec.to_string()).map_err(|e| e.to_string())?;
+    std::fs::write(temp.path().join("empty.ts"), "").map_err(|e| e.to_string())?;
+    let list = output(
+        command(exe, root, &config).args([
+            "--listFilesOnly",
+            "--traceResolution",
+            "false",
+            "--explainFiles",
+            "false",
+        ]),
+        &config,
+    )?;
+    if !list.stderr.is_empty() || !matches!(list.status.code(), Some(0..=2)) {
+        return Err(failure(&list));
+    }
+    Ok(!list.status.success() && repeats_error(&list, root, errors, false))
 }
 
 /// Resolve the requested importer/specifier pairs in a single TSRS trace.
@@ -157,10 +216,14 @@ fn run_check(
     }
     // Inherited options can lose their diagnostic location. Listing the program
     // validates compiler options without reporting type errors such as TS2318.
-    if diagnostics.iter().any(|d| d.file.is_none())
-        && !output(check_command().arg("--listFilesOnly"), project)?
-            .status
-            .success()
+    if inherited_config_error(executable, root, project, &diagnostics)?
+        || (diagnostics.iter().any(|d| d.file.is_none())
+            && repeats_error(
+                &output(check_command().arg("--listFilesOnly"), project)?,
+                root,
+                &diagnostics,
+                true,
+            ))
     {
         return Err(failure(&result));
     }
