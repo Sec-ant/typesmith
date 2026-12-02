@@ -15,6 +15,7 @@ use crate::{
 use super::{
     environment,
     patch::{Changes, Replacements, read_source},
+    providers::CallBinding,
     scratch,
 };
 
@@ -85,6 +86,8 @@ impl Revision {
             let mut targets = checker::resolutions(exe, root, project, &queries)?;
             targets.retain(|(importer, module), target| {
                 recovery::runtime_provider(root, importer, module, target)
+                    && (root == repo.root
+                        || recovery::same_provider_scope(root, &repo.root, target))
             });
             Ok(targets)
         };
@@ -127,6 +130,49 @@ impl Revision {
         self.files
             .get(path)
             .is_some_and(|file| file.contains(call, text))
+    }
+
+    fn matching_sites(
+        &self,
+        path: &Path,
+        observed: &ImportedCall,
+        source: &Source,
+    ) -> Option<BTreeMap<String, usize>> {
+        let mut sites = BTreeMap::new();
+        if let Some(file) = self.files.get(path) {
+            for call in &file.calls {
+                if call.same_invocation(&file.text, observed, &source.text, path)? {
+                    let statement = file.text[call.statement.clone()].replace("\r\n", "\n");
+                    *sites.entry(statement).or_default() += 1;
+                }
+            }
+        }
+        Some(sites)
+    }
+
+    fn introduces(
+        &self,
+        base: &Self,
+        path: &Path,
+        call: &ImportedCall,
+        source: &Source,
+    ) -> Option<bool> {
+        let before = base.matching_sites(path, call, source)?;
+        if before.is_empty() {
+            return Some(true);
+        }
+        // An equivalent old invocation can coexist elsewhere (as in Tovu).
+        // Account for each old occurrence in a surviving statement before
+        // attributing the diagnostic's distinct statement to this parent.
+        let enclosing = source.text[call.statement.clone()].replace("\r\n", "\n");
+        let after = self.matching_sites(path, call, source)?;
+        Some(
+            !before.contains_key(&enclosing)
+                && after.contains_key(&enclosing)
+                && before
+                    .iter()
+                    .all(|(site, count)| after.get(site).is_some_and(|n| n >= count)),
+        )
     }
 
     fn contains_site(&self, path: &Path, site: &ImportedCall, source: &Source) -> bool {
@@ -184,7 +230,8 @@ fn equivalent_argument(
             } else {
                 &b.span
             };
-            from.text[a.span.clone()] == to.text[target.clone()]
+            from.text[a.span.clone()].replace("\r\n", "\n")
+                == to.text[target.clone()].replace("\r\n", "\n")
         })
 }
 
@@ -246,7 +293,7 @@ pub(super) fn infer(
     roots: &BTreeSet<PathBuf>,
     base: &str,
     parents: &[String; 2],
-) -> Result<Option<Changes>, String> {
+) -> Result<Option<(Changes, BTreeSet<CallBinding>)>, String> {
     if diagnostics.is_empty()
         || diagnostics.iter().any(|d| {
             d.code != 2345
@@ -318,6 +365,7 @@ pub(super) fn infer(
     };
     let mut edits = BTreeMap::<PathBuf, Replacements>::new();
     let mut wrappers = BTreeMap::new();
+    let mut bindings = BTreeSet::new();
     for failure in failures {
         let path = &failure.file;
         let source = &sources[path];
@@ -336,7 +384,9 @@ pub(super) fn infer(
         let Some(provider) = merged.provider(path, call) else {
             return Ok(None);
         };
-        if consumer.provider(path, call) != Some(provider) {
+        if consumer.provider(path, call) != Some(provider)
+            || consumer.introduces(ancestor, path, call, source) != Some(true)
+        {
             return Ok(None);
         }
         let wrapper = match wrappers.entry((di, provider, &call.imported)) {
@@ -373,6 +423,12 @@ pub(super) fn infer(
         if !migration.witnessed(&repo.root, path, call, wrapper) {
             return Ok(None);
         }
+        bindings.insert(CallBinding {
+            file: path.clone(),
+            local: call.local.clone(),
+            imported: call.imported.clone(),
+            provider: provider.clone(),
+        });
         let replacement = format!(
             "{{ {}: {} }}",
             wrapper.property,
@@ -383,7 +439,7 @@ pub(super) fn infer(
             .or_default()
             .insert((arg.span.start, arg.span.end), replacement);
     }
-    Ok(Some(
+    Ok(Some((
         edits
             .into_iter()
             .map(|(path, replacements)| {
@@ -391,5 +447,6 @@ pub(super) fn infer(
                 (path, (original, replacements))
             })
             .collect(),
-    ))
+        bindings,
+    )))
 }

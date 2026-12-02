@@ -1,24 +1,8 @@
 //! Public CLI contracts for migrating callers to a provider's proven argument wrapper.
+mod support;
 use std::{fs, path::Path, process::Command};
 
-fn git(root: &Path, args: &[&str]) {
-    let run = Command::new("git")
-        .current_dir(root)
-        .args([
-            "-c",
-            "user.name=Typesmith",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(run.status.success(), "{args:?}: {run:?}");
-}
+use support::git;
 
 fn commit(root: &Path, message: &str) {
     git(root, &["add", "-A"]);
@@ -50,8 +34,8 @@ const METRICS: Case = Case {
     module: "metrics",
     old: "export function rate(label: string, arg: { score: number } | number) {\n const n = typeof arg === 'number' ? arg : arg.score;\n return label + n;\n}\n",
     new: "export function rate(label: string, { score: n }: { score: number }) {\n return label + n;\n}\n",
-    peer: "import {\\u0072ate as score} from './metrics'; export const previous = score('existing', 2);",
-    migrated: "import {\\u0072ate as score} from './metrics'; export const previous = score('existing', { score: 2 });",
+    peer: "import {\\u0072ate as score} from './metrics'; export const previous = score(('existing' +\r\n  ''), 2);",
+    migrated: "import {\\u0072ate as score} from './metrics'; export const previous = score(('existing' +\n  ''), { score: 2 });",
     consumer: "import {\\u0072ate as measure} from './metrics'; export const next = measure('next', 0x16);",
     expected: "import {\\u0072ate as measure} from './metrics'; export const next = measure('next', { score: 0x16 });",
 };
@@ -101,7 +85,7 @@ fn history(root: &Path, cases: &[&Case], incoming: &str, negative: Option<&str>)
 
 fn repair(root: &Path) -> (i32, serde_json::Value) {
     let exe = std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into());
-    let out = Command::new(env!("CARGO_BIN_EXE_typesmith"))
+    let out = support::command(env!("CARGO_BIN_EXE_typesmith"))
         .current_dir(root)
         .args(["repair", "--write", "--json", "--checker"])
         .arg(exe)
@@ -288,4 +272,66 @@ fn composes_proven_argument_and_duplicate_repairs_in_one_file() {
         fs::read_to_string(client).unwrap(),
         donor + "export const next = save({ path: 'new' });\n"
     );
+}
+
+#[test]
+#[ignore = "requires pinned TSRS"]
+fn attributes_the_diagnosed_invocation_independently_of_other_bound_calls() {
+    for (old_input, consumer_call, expected) in [
+        // Replacing an old, compatible object call creates a new scalar call without changing the total.
+        (
+            "{path: 'old'}",
+            "save('new');",
+            Some("save({ path: 'new' });"),
+        ),
+        // The old scalar call merely changes its enclosing statement, quote style and local spelling.
+        // A second object call must not count as a second occurrence of this invocation.
+        (
+            "'new'",
+            "invoke(\"new\"); export const other = invoke({path: 'other'});",
+            None,
+        ),
+        // A second identical scalar call also cannot establish which one survived a changed statement.
+        (
+            "'new'",
+            "invoke('new'); export const other = invoke('new');",
+            None,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-qb", "base"]);
+        fs::write(root.join("tsconfig.json"), CONFIG).unwrap();
+        fs::write(root.join("storage.ts"), STORAGE.old).unwrap();
+        fs::write(root.join("peer.ts"), STORAGE.peer).unwrap();
+        fs::write(root.join("client.ts"),format!("import {{save}} from './storage';\n// @ts-ignore\nexport const old=save({old_input});")).unwrap();
+        commit(root, "record the old invocation");
+        git(root, &["switch", "-qc", "migration"]);
+        fs::write(root.join("storage.ts"), STORAGE.new).unwrap();
+        fs::write(root.join("peer.ts"), STORAGE.migrated).unwrap();
+        commit(root, "migrate a different call site");
+        git(root, &["switch", "-qc", "consumer", "base"]);
+        let name = if expected.is_some() {
+            "save"
+        } else {
+            "save as invoke"
+        };
+        let prefix = format!("import {{{name}}} from './storage';\nexport const next=");
+        let next = format!("{prefix}{consumer_call}");
+        fs::write(root.join("client.ts"), &next).unwrap();
+        commit(root, "update the consumer");
+        git(root, &["merge", "--no-ff", "-qm", "combine", "migration"]);
+        let (code, report) = repair(root);
+        if let Some(fixed) = expected {
+            assert_eq!(code, 0, "{report}");
+            assert_eq!(
+                fs::read_to_string(root.join("client.ts")).unwrap(),
+                format!("{prefix}{fixed}")
+            );
+        } else {
+            assert_eq!(code, 1, "{report}");
+            assert_eq!(report["diagnostics"][0]["code"], 2345);
+            assert_eq!(fs::read_to_string(root.join("client.ts")).unwrap(), next);
+        }
+    }
 }

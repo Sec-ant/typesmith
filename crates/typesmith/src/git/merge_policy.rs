@@ -18,8 +18,10 @@ impl MergePolicy {
         // Only these scalar settings affect rename detection or normalization.
         // Git's own parser handles boolean aliases, numeric limits, and precedence
         // between the diff.* and merge.* settings.
-        let keys = r"^(merge\.(default|renames|renamelimit|directoryrenames|renormalize|(text|binary|union)\.(driver|name|recursive))|diff\.(renames|renamelimit))$";
+        let keys = r"^(merge\.(default|renames|renamelimit|directoryrenames|renormalize|(text|binary|union|set|unset|unspecified)\.(driver|name|recursive))|diff\.(renames|renamelimit))$";
         let output = command(root)
+            // GIT_CONFIG overrides only the config subcommand, not a normal merge.
+            .env_remove("GIT_CONFIG")
             .args(["config", "--null", "--get-regexp", keys])
             .output()
             .map_err(|e| format!("read Git merge configuration: {e}"))?;
@@ -74,8 +76,16 @@ impl MergePolicy {
     }
 
     pub(super) fn check_driver(&self, attribute: &[u8]) -> Result<(), String> {
-        // 'merge' and '-merge' select the compiled Git drivers directly. A named
-        // attribute, or an explicitly configured default, consults the registry.
+        // check-attr renders a literal driver called "unset" exactly like -merge.
+        // A registered driver with such a name makes the result ambiguous.
+        if matches!(attribute, b"set" | b"unset" | b"unspecified") {
+            let name = std::str::from_utf8(attribute).expect("ASCII attribute state");
+            if self.overrides.contains(name) {
+                return Err(format!(
+                    "ambiguous Git merge attribute: {name} also names a registered driver"
+                ));
+            }
+        }
         let name = match attribute {
             b"unset" | b"set" => return Ok(()),
             b"unspecified" => &self.default,

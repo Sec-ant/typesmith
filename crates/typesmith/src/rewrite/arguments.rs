@@ -224,18 +224,22 @@ pub(super) fn infer(
     let old_body = old.body.as_ref()?;
     let new_body = new.body.as_ref()?;
     let first = old_body.statements.first()?;
-    if !n.observed_in(first) {
+    if old_body.directives.content_ne(&new_body.directives) || !n.observed_in(first) {
         return None;
     }
     // Require the declaration and executable body to be byte-identical apart
     // from the changed parameter, removed normalization and adjacent spacing.
     let pos = |i: u32| i as usize;
+    let new_prologue_end = new_body
+        .directives
+        .last()
+        .map_or(new_body.span.start + 1, |d| d.span.end);
     if before[pos(old.span.start)..pos(a.span.start)]
         != after[pos(new.span.start)..pos(b.span.start)]
         || before[pos(a.span.end)..pos(first.span().start)].trim_end()
-            != after[pos(b.span.end)..pos(new_body.span.start) + 1].trim_end()
+            != after[pos(b.span.end)..pos(new_prologue_end)].trim_end()
         || before[pos(first.span().end)..pos(old.span.end)].trim_start()
-            != after[pos(new_body.span.start) + 1..pos(new.span.end)].trim_start()
+            != after[pos(new_prologue_end)..pos(new.span.end)].trim_start()
     {
         return None;
     }
@@ -282,6 +286,17 @@ mod tests {
                 primitive: Primitive::Number
             })
         );
+    }
+
+    #[test]
+    fn preserves_the_function_directive_prologue() {
+        let directive = "'use server'; ";
+        let before = BEFORE.replace("return label", &format!("{directive}return label"));
+        let after = AFTER.replace("return label", &format!("{directive}return label"));
+        assert!(infer(Path::new("api.ts"), &before, &after, "select").is_none());
+
+        let before = BEFORE.replace("const n =", &format!("{directive}const n ="));
+        assert!(infer(Path::new("api.ts"), &before, &after, "select").is_some());
     }
 
     #[test]

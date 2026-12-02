@@ -157,16 +157,13 @@ impl Repository {
             .collect()
     }
 
-    pub(super) fn untracked_sources(&self) -> Result<std::collections::BTreeSet<PathBuf>, String> {
+    pub(super) fn untracked_files(&self) -> Result<std::collections::BTreeSet<PathBuf>, String> {
         let bytes =
             run(command(&self.root).args(["ls-files", "--others", "--exclude-standard", "-z"]))?;
         let mut paths = std::collections::BTreeSet::new();
         for entry in bytes.split(|&b| b == 0).filter(|p| !p.is_empty()) {
             let path = git_path(entry)?;
-            if matches!(
-                path.extension().and_then(OsStr::to_str),
-                Some("ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx" | "json")
-            ) && !path
+            if !path
                 .components()
                 .any(|part| part.as_os_str() == "node_modules")
             {

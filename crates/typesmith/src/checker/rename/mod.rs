@@ -1,6 +1,5 @@
 //! Query a bound declaration and its exact identifier edits in a selected project.
 mod projects;
-mod session;
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -11,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use session::Session;
+use super::protocol::Session;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Site {

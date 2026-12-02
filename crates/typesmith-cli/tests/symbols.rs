@@ -1,25 +1,9 @@
 //! Check historical symbol renames through the CLI, including type-correct captures.
+mod support;
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 
-fn git(root: &Path, args: &[&str]) {
-    let output = Command::new("git")
-        .current_dir(root)
-        .args([
-            "-c",
-            "user.name=Typesmith test",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{args:?}: {output:?}");
-}
+use support::git;
 
 fn commit(root: &Path, message: &str, files: &[(&str, &str)]) {
     for (path, text) in files {
@@ -89,7 +73,7 @@ fn check_history(
         &["merge", "--no-ff", "-qm", "merge new consumer", "consumer"],
     );
     let invoke = |mode: &str| {
-        Command::new(env!("CARGO_BIN_EXE_typesmith"))
+        support::command(env!("CARGO_BIN_EXE_typesmith"))
             .current_dir(&root)
             .args(["repair", mode, "--json", "--project", project, "--checker"])
             .arg(&checker)
@@ -142,19 +126,26 @@ const RENAMED: &str = "export function load() { return 7; }\n";
 const PEER: &str = "export {read as getValue} from './api';\n";
 const MOVED_PEER: &str = "export {load as getValue} from './api';\n";
 
-#[test]
-#[ignore = "uses pinned TSRS LSP; run just replay"]
-fn migrates_only_bound_identifiers_including_aliased_imports() {
-    check(History {
+fn renamed_function<'a>(fresh: &'a str, expected: Option<&'a str>) -> History<'a> {
+    History {
         api: FUNCTION,
         donor_api: RENAMED,
         peer: PEER,
         donor_peer: MOVED_PEER,
-        fresh: "/* 🦀 */ import {read as local} from './api';\nexport const result=local();\nexport const read='unrelated';\n",
-        expected: Some(
+        fresh,
+        expected,
+    }
+}
+
+#[test]
+#[ignore = "uses pinned TSRS LSP; run just replay"]
+fn migrates_only_bound_identifiers_including_aliased_imports() {
+    check(renamed_function(
+        "/* 🦀 */ import {read as local} from './api';\nexport const result=local();\nexport const read='unrelated';\n",
+        Some(
             "/* 🦀 */ import {load as local} from './api';\nexport const result=local();\nexport const read='unrelated';\n",
         ),
-    });
+    ));
 }
 
 #[test]
@@ -188,14 +179,10 @@ fn migrates_member_access_and_contextual_object_keys_only_for_the_declaring_type
 #[test]
 #[ignore = "uses pinned TSRS LSP; run just replay"]
 fn a_local_binding_with_the_new_spelling_cannot_capture_a_call() {
-    check(History {
-        api: FUNCTION,
-        donor_api: RENAMED,
-        peer: PEER,
-        donor_peer: MOVED_PEER,
-        fresh: "import {read} from './api';\nexport function choose(load:()=>number) { return read(); }\n",
-        expected: None,
-    });
+    check(renamed_function(
+        "import {read} from './api';\nexport function choose(load:()=>number) { return read(); }\n",
+        None,
+    ));
 }
 
 #[test]
@@ -265,7 +252,7 @@ fn applies_only_the_missing_calls_in_a_partially_migrated_file() {
         fs::read_to_string(root.join("api.ts")).unwrap(),
         format!("{donor}{added}")
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_typesmith"))
+    let output = support::command(env!("CARGO_BIN_EXE_typesmith"))
         .current_dir(root)
         .args(["repair", "--write", "--json", "--checker"])
         .arg(checker)
@@ -286,14 +273,10 @@ const DECOY: &str = "export function read() {return 2;}\nexport function load() 
 #[ignore = "uses pinned TSRS LSP; run just replay"]
 fn uses_the_selected_custom_config_when_a_solution_owns_its_files() {
     check_project(
-        History {
-            api: FUNCTION,
-            donor_api: RENAMED,
-            peer: PEER,
-            donor_peer: MOVED_PEER,
-            fresh: "import {read} from './api';\nexport const value=read();\n",
-            expected: Some("import {load} from './api';\nexport const value=load();\n"),
-        },
+        renamed_function(
+            "import {read} from './api';\nexport const value=read();\n",
+            Some("import {load} from './api';\nexport const value=load();\n"),
+        ),
         "tsconfig.app.json",
         "new consumer.ts",
         &[
@@ -312,14 +295,10 @@ fn uses_the_selected_custom_config_when_a_solution_owns_its_files() {
 #[ignore = "uses pinned TSRS LSP; run just replay"]
 fn skips_an_alternate_project_when_the_language_server_selects_another_config() {
     check_project(
-        History {
-            api: FUNCTION,
-            donor_api: RENAMED,
-            peer: PEER,
-            donor_peer: MOVED_PEER,
-            fresh: "import {read as primary} from './api';\nimport {read as fallback} from '@api';\nexport const value=primary()+fallback();\n",
-            expected: None,
-        },
+        renamed_function(
+            "import {read as primary} from './api';\nimport {read as fallback} from '@api';\nexport const value=primary()+fallback();\n",
+            None,
+        ),
         "tsconfig.custom.json",
         "new consumer.ts",
         &[
@@ -334,14 +313,10 @@ fn skips_an_alternate_project_when_the_language_server_selects_another_config() 
 #[ignore = "uses pinned TSRS LSP; run just replay"]
 fn preserves_an_edited_document_owned_by_a_nested_config_with_different_bindings() {
     check_project(
-        History {
-            api: FUNCTION,
-            donor_api: RENAMED,
-            peer: PEER,
-            donor_peer: MOVED_PEER,
-            fresh: "import {read} from '@api';\nexport const value=read();\n",
-            expected: None,
-        },
+        renamed_function(
+            "import {read} from '@api';\nexport const value=read();\n",
+            None,
+        ),
         "tsconfig.json",
         "nested/new consumer.ts",
         &[
@@ -359,14 +334,10 @@ fn preserves_an_edited_document_owned_by_a_nested_config_with_different_bindings
 #[ignore = "uses pinned TSRS LSP; run just replay"]
 fn skips_sources_shared_by_two_leaves_of_one_solution() {
     check_project(
-        History {
-            api: FUNCTION,
-            donor_api: RENAMED,
-            peer: PEER,
-            donor_peer: MOVED_PEER,
-            fresh: "import {read} from '@api';\nexport const value=read();\n",
-            expected: None,
-        },
+        renamed_function(
+            "import {read} from '@api';\nexport const value=read();\n",
+            None,
+        ),
         "tsconfig.app.json",
         "new consumer.ts",
         &[
@@ -398,14 +369,10 @@ fn preserves_a_structural_object_with_a_different_value_at_the_new_key() {
 #[ignore = "uses pinned TSRS LSP; run just replay"]
 fn preserves_value_imports_when_only_the_types_entry_has_the_new_name() {
     check_project(
-        History {
-            api: FUNCTION,
-            donor_api: RENAMED,
-            peer: PEER,
-            donor_peer: MOVED_PEER,
-            fresh: "import {read} from '#api';\nexport const value=read();\n",
-            expected: None,
-        },
+        renamed_function(
+            "import {read} from '#api';\nexport const value=read();\n",
+            None,
+        ),
         "tsconfig.json",
         "new consumer.ts",
         &[
@@ -423,14 +390,10 @@ fn preserves_value_imports_when_only_the_types_entry_has_the_new_name() {
 #[ignore = "uses pinned TSRS LSP; run just replay"]
 fn retains_the_merge_diagnostic_when_the_common_ancestor_has_no_selected_project() {
     check_history(
-        History {
-            api: FUNCTION,
-            donor_api: RENAMED,
-            peer: PEER,
-            donor_peer: MOVED_PEER,
-            fresh: "import {read} from './api';\nexport const value=read();\n",
-            expected: None,
-        },
+        renamed_function(
+            "import {read} from './api';\nexport const value=read();\n",
+            None,
+        ),
         "tsconfig.json",
         "new consumer.ts",
         &[],
@@ -459,4 +422,64 @@ fn replays_a_rename_on_crlf_checkouts_with_lf_git_blobs() {
             (".gitattributes", "*.ts text eol=crlf\n"),
         ],
     );
+}
+
+#[test]
+#[ignore = "uses pinned TSRS LSP; run just replay"]
+fn follows_a_solution_beside_the_selected_project_to_its_other_leaf() {
+    check_project(
+        renamed_function(
+            "import {read} from './api';\nexport const value=read();\n",
+            None,
+        ),
+        "tsconfig.json",
+        "new consumer.ts",
+        &[
+            ("tsconfig.json", ROOT_PATHS),
+            (
+                "build/ci.json",
+                r#"{"files":null,"references":[{"path":"../tsconfig.json"},{"path":"../alt/app.json"}]}"#,
+            ),
+            (
+                "alt/app.json",
+                r#"{"compilerOptions":{"moduleSuffixes":[".alternate",""],"types":[]},"include":["../*.ts"]}"#,
+            ),
+            ("api.alternate.ts", DECOY),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "uses pinned TSRS LSP; run just replay"]
+fn preserves_objects_visible_to_direct_eval_and_migrates_objects_in_other_scopes() {
+    let eval = "import type {Job} from './api';\nconst item:Job={run:'yes'};\nexport const value=[item.run,eval('item.run')];\n";
+    let hoisted = "import type {Job} from './api';if (true) {var item:Job={run:'yes'};} export const value=eval('item.run');";
+    let separate = "import type {Job} from './api';\nfunction other() {eval('0');}\nexport function value(){const item:Job={run:'yes'};return item.run;}\n";
+    let shadow = "import type {Job} from './api';\nconst item:Job={run:'yes'};function other(item:string){eval('item');} export const value=item.run;\n";
+    let safe = separate.replace("run", "execute");
+    let shadowed = shadow.replace("run", "execute");
+    for (fresh, expected) in [
+        (eval, None),
+        (hoisted, None),
+        (separate, Some(safe.as_str())),
+        (shadow, Some(shadowed.as_str())),
+    ] {
+        check(History {
+            api: "export interface Job {run:string}\n",
+            donor_api: "export interface Job {execute:string}\n",
+            peer: "export {};\n",
+            donor_peer: "export {};\n",
+            fresh,
+            expected,
+        });
+    }
+}
+
+#[test]
+#[ignore = "uses pinned TSRS LSP; run just replay"]
+fn preserves_a_named_value_import_used_by_direct_eval() {
+    check(renamed_function(
+        "import {read} from './api';export const pair=[read(),eval('read()')];",
+        None,
+    ));
 }

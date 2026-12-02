@@ -1,4 +1,5 @@
 //! Exercise the public boundary between a verified merge and unrelated project inputs.
+mod support;
 use serde_json::Value;
 use std::{
     ffi::OsString,
@@ -7,24 +8,7 @@ use std::{
     process::{Command, Output},
 };
 
-fn git(root: &Path, args: &[&str]) {
-    let result = Command::new("git")
-        .current_dir(root)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "user.name=Typesmith test",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{args:?}: {result:?}");
-}
+use support::git;
 
 fn commit(root: &Path, message: &str, files: &[(&str, &str)]) {
     for (file, contents) in files {
@@ -51,7 +35,7 @@ fn checker() -> OsString {
 }
 
 fn typesmith(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_typesmith"))
+    support::command(env!("CARGO_BIN_EXE_typesmith"))
         .current_dir(root)
         .args(args)
         .args(["--json", "--checker"])
@@ -256,7 +240,10 @@ fn an_untracked_dependency_cannot_validate_an_otherwise_repairable_edit() {
         "migrate the provider and its consumer",
         &[
             ("peer.ts", new),
-            ("new.ts", "export {value} from './shim';\n"),
+            (
+                "new.ts",
+                "import {value as supplied} from './shim'; export const value = supplied;\n",
+            ),
         ],
     );
     git(root, &["switch", "-q", "topic"]);
@@ -340,7 +327,9 @@ fn verify_provider_change(change: ProviderChange) {
 
     git(root, &["switch", "-q", "topic"]);
     match change {
-        ProviderChange::DeleteHigherPriority => git(root, &["rm", "-q", "new.ts"]),
+        ProviderChange::DeleteHigherPriority => {
+            git(root, &["rm", "-q", "new.ts"]);
+        }
         ProviderChange::AddHigherPriority => fs::write(root.join("new.ts"), unrelated).unwrap(),
         ProviderChange::AddUnrelated => fs::write(root.join("other.ts"), unrelated).unwrap(),
     }
@@ -489,7 +478,7 @@ fn printed_patch_applies_with_lone_cr_and_no_final_lf() {
         &[("caller.ts", &source), ("final-cr.ts", &with_final_cr)],
     );
     merge_topic(root);
-    let preview = Command::new(env!("CARGO_BIN_EXE_typesmith"))
+    let preview = support::command(env!("CARGO_BIN_EXE_typesmith"))
         .current_dir(root)
         .args(["repair", "--diff", "--checker"])
         .arg(checker())
@@ -507,4 +496,212 @@ fn printed_patch_applies_with_lone_cr_and_no_final_lf() {
             before.replace("./old", "./new").as_bytes()
         );
     }
+}
+
+#[test]
+#[ignore = "requires TSRS; just replay supplies the pinned executable"]
+fn restored_inherited_config_cannot_certify_a_clean_or_repaired_merge() {
+    let initial = "export const state = {\n  first: 1,\n  middle: 2,\n  last: 3,\n};\n";
+    let donor = initial.replace("  first", "  shared: {},\n  first");
+    let consumer = initial.replace("};", "  shared: {},\n};");
+    let base = r#"{"compilerOptions":{"types":[],"lib":["es5"]}}"#;
+    let project_config = r#"{"extends":["./bridge.jsonc"],"files":["entry.ts"]}"#;
+    for repairable in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        project(
+            root,
+            ENTRY_PROJECT,
+            &[
+                ("entry.ts", initial),
+                ("base.settings", base),
+                (
+                    "bridge.jsonc",
+                    r#"{/* inherited */ "extends":"./base.settings",}"#,
+                ),
+            ],
+        );
+        git(root, &["rm", "base.settings"]);
+        commit(
+            root,
+            "add field and remove unused config",
+            &[("entry.ts", &donor)],
+        );
+        passing_compiler(root);
+        git(root, &["switch", "-q", "topic"]);
+        let source = if repairable { &consumer } else { initial };
+        commit(
+            root,
+            "select the shared configuration",
+            &[("tsconfig.json", project_config), ("entry.ts", source)],
+        );
+        passing_compiler(root);
+        merge_topic(root);
+        let entry = fs::read_to_string(root.join("entry.ts")).unwrap();
+        fs::write(root.join("base.settings"), base).unwrap();
+        let result = typesmith(
+            root,
+            &["repair", if repairable { "--write" } else { "--check" }],
+        );
+        let reason = rejection_reason(&result, 1, "unresolved");
+        assert!(
+            reason.contains("untracked") && reason.contains("base.settings"),
+            "{reason}"
+        );
+        assert_eq!(fs::read_to_string(root.join("entry.ts")).unwrap(), entry);
+        assert_eq!(
+            fs::read_to_string(root.join("base.settings")).unwrap(),
+            base
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+#[ignore = "requires TSRS; just replay supplies the pinned executable"]
+fn package_config_inheritance_checks_only_inputs_of_the_selected_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("settings")).unwrap();
+    fs::create_dir(root.join("node_modules")).unwrap();
+    std::os::unix::fs::symlink("../settings", root.join("node_modules/settings")).unwrap();
+    let config = r#"{"extends":"settings","files":["entry.ts"]}"#;
+    project(
+        root,
+        config,
+        &[
+            (".gitignore", "node_modules/\n"),
+            ("entry.ts", "export {};"),
+            (
+                "settings/package.json",
+                r#"{"name":"settings","tsconfig":"main.json"}"#,
+            ),
+        ],
+    );
+    fs::write(
+        root.join("settings/main.json"),
+        r#"{"compilerOptions":{"strict":true}}"#,
+    )
+    .unwrap();
+    passing_compiler(root);
+    let result = typesmith(root, &["repair", "--check"]);
+    assert!(rejection_reason(&result, 1, "unresolved").contains("untracked"));
+    commit(root, "track the selected package config", &[]);
+    fs::write(root.join("unused.jsonc"), r#"{"extends":"./missing"}"#).unwrap();
+    let accepted = typesmith(root, &["repair", "--check"]);
+    assert!(accepted.status.success(), "{accepted:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&accepted.stdout).unwrap()["status"],
+        "clean"
+    );
+    fs::write(root.join("local.settings"), config).unwrap();
+    let selected = typesmith(root, &["repair", "--check", "--project", "local.settings"]);
+    let reason = rejection_reason(&selected, 1, "unresolved");
+    assert!(reason.contains("local.settings"), "{reason}");
+}
+
+#[test]
+#[cfg(unix)]
+#[ignore = "requires TSRS; just replay supplies the pinned executable"]
+fn absolute_inheritance_observes_the_selected_package_config_and_its_real_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("config-pkg")).unwrap();
+    fs::create_dir(root.join("node_modules")).unwrap();
+    std::os::unix::fs::symlink("../config-pkg", root.join("node_modules/settings")).unwrap();
+    project(
+        &root,
+        r#"{"extends":"settings","files":["entry.ts"]}"#,
+        &[
+            (".gitignore", "node_modules/\n"),
+            ("entry.ts", "export {};"),
+            (
+                "config-pkg/package.json",
+                r#"{"name":"settings","tsconfig":"selected.json"}"#,
+            ),
+            (
+                "config-pkg/selected.json",
+                &serde_json::json!({"extends": root.join("required.settings")}).to_string(),
+            ),
+            (
+                "config-pkg/unused.json",
+                &serde_json::json!({"extends": root.join("unused.settings")}).to_string(),
+            ),
+        ],
+    );
+    fs::write(root.join("required.settings"), "{}").unwrap();
+    fs::write(root.join("unused.settings"), "{}").unwrap();
+    passing_compiler(&root);
+    let rejected = typesmith(&root, &["repair", "--check"]);
+    assert!(rejection_reason(&rejected, 1, "unresolved").contains("required.settings"));
+    git(&root, &["add", "required.settings"]);
+    git(&root, &["commit", "-qm", "track the selected config"]);
+    let clean = typesmith(&root, &["repair", "--check"]);
+    assert!(clean.status.success(), "{clean:?}");
+}
+
+#[test]
+#[cfg(unix)]
+#[ignore = "requires TSRS; just replay supplies the pinned executable"]
+fn untracked_symlink_component_of_an_inherited_config_is_an_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join("committed")).unwrap();
+    project(
+        root,
+        r#"{"extends":"./link/base.json","files":["entry.ts"]}"#,
+        &[
+            ("entry.ts", "export {};"),
+            ("committed/base.json", r#"{"files":["own.ts"]}"#),
+            ("committed/own.ts", "export {};"),
+        ],
+    );
+    std::os::unix::fs::symlink("committed", root.join("link")).unwrap();
+    passing_compiler(root);
+    let actual = typesmith(root, &["repair", "--check"]);
+    assert!(rejection_reason(&actual, 1, "unresolved").contains("link"));
+    let selected = typesmith(root, &["repair", "--check", "-p", "link/base.json"]);
+    assert!(rejection_reason(&selected, 1, "unresolved").contains("link"));
+    git(root, &["add", "link"]);
+    git(root, &["commit", "-qm", "track the configuration path"]);
+    std::os::unix::fs::symlink("committed", root.join("unrelated")).unwrap();
+    let result = typesmith(root, &["repair", "--check"]);
+    assert!(result.status.success(), "{result:?}");
+}
+
+#[test]
+#[cfg(unix)]
+#[ignore = "requires TSRS; just replay supplies the pinned executable"]
+fn cli_only_checker_verifies_local_inheritance_and_declines_a_live_absolute_reference() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    let wrapper = tmp.path().join("cli-checker");
+    fs::write(&wrapper, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo custom; exit 0; fi\nexec \"$COMPILER_FOR_TEST\" \"$@\"\n").unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    project(
+        &root,
+        r#"{/*selected*/ "extends":"./base.json","files":["entry.ts"]}"#,
+        &[("entry.ts", "export {};"), ("base.json", "{}")],
+    );
+    fs::write(root.join("unused.jsonc"), "{}").unwrap();
+    let run_custom = || {
+        support::command(env!("CARGO_BIN_EXE_typesmith"))
+            .current_dir(&root)
+            .env("COMPILER_FOR_TEST", checker())
+            .args(["repair", "--check", "--json", "--checker"])
+            .arg(&wrapper)
+            .output()
+            .unwrap()
+    };
+    let first = run_custom();
+    assert!(first.status.success(), "{first:?}");
+    let absolute = serde_json::json!({"extends":root.canonicalize().unwrap().join("required.settings"),"files":["entry.ts"]});
+    fs::write(root.join("tsconfig.json"), absolute.to_string()).unwrap();
+    git(&root, &["add", "tsconfig.json"]);
+    git(&root, &["commit", "-qm", "select the external path"]);
+    fs::write(root.join("required.settings"), "{}").unwrap();
+    let reason = rejection_reason(&run_custom(), 1, "unresolved");
+    assert!(reason.contains("untracked"), "{reason}");
 }

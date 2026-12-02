@@ -56,7 +56,7 @@ pub enum MergeOutcome {
         /// Repository-relative paths requiring Git conflict resolution.
         #[serde(serialize_with = "crate::model::serialize_paths")]
         paths: Vec<PathBuf>,
-        /// Git's explanation when the conflict has no unmerged index entries.
+        /// Git's explanations for content and structural conflicts, including directory collisions.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         messages: Vec<String>,
     },

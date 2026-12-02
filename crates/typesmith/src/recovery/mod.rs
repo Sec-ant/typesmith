@@ -16,7 +16,9 @@ use crate::{
 /// Historical import evidence whose module targets still need a compiler resolution check.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Migration {
+    pub(super) declaration_type_only: bool,
     pub(super) donor: String,
+    pub(super) values: BTreeSet<String>,
     pub(super) consumer: PathBuf,
     pub(super) module: String,
     pub(super) witnesses: BTreeSet<PathBuf>,
@@ -75,6 +77,7 @@ impl<'a> History<'a> {
         &mut self,
         path: &Path,
         broken: &Import,
+        verbatim: bool,
     ) -> Result<Option<Migration>, String> {
         let base = self.base.clone();
         let parents = self.parents.clone();
@@ -84,7 +87,7 @@ impl<'a> History<'a> {
         let contains = |rev: &str| {
             self.parsed[rev][path]
                 .iter()
-                .any(|item| item.matches(broken))
+                .any(|item| item.matches(broken, verbatim))
         };
         if contains(&base) {
             return Ok(None);
@@ -146,7 +149,7 @@ impl<'a> History<'a> {
             .filter(|path| {
                 self.parsed[&base][*path]
                     .iter()
-                    .any(|old| old.module == broken.module && old.supplies(broken))
+                    .any(|old| old.module == broken.module && old.supplies(broken, verbatim))
             })
             .collect();
         let head = self.repo.head.clone();
@@ -161,14 +164,14 @@ impl<'a> History<'a> {
             let merged = &self.parsed[&head][witness];
             for old in before
                 .iter()
-                .filter(|i| i.module == broken.module && i.supplies(broken))
+                .filter(|i| i.module == broken.module && i.supplies(broken, verbatim))
             {
-                if after.iter().chain(merged).any(|i| i.matches(old)) {
+                if after.iter().chain(merged).any(|i| i.matches(old, verbatim)) {
                     continue;
                 }
                 for new in after
                     .iter()
-                    .filter(|i| i.module != old.module && i.same_bindings(old))
+                    .filter(|i| i.module != old.module && i.same_bindings(old, verbatim))
                 {
                     if relative(&new.module) && dir != directory {
                         continue;
@@ -182,8 +185,8 @@ impl<'a> History<'a> {
                         // Its surviving import text no longer establishes the provider.
                         return Ok(None);
                     }
-                    if !before.iter().any(|i| i.matches(new))
-                        && merged.iter().any(|i| i.matches(new))
+                    if !before.iter().any(|i| i.matches(new, verbatim))
+                        && merged.iter().any(|i| i.matches(new, verbatim))
                     {
                         destinations
                             .entry(new.module.clone())
@@ -205,7 +208,9 @@ impl<'a> History<'a> {
                     .compatible(directory, &broken.module, destination)
             })
             .map(|(module, witnesses)| Migration {
+                declaration_type_only: broken.declaration_type_only,
                 donor: parents[migrating].clone(),
+                values: broken.value_names(),
                 consumer: path.to_owned(),
                 module,
                 witnesses,
@@ -222,6 +227,29 @@ pub(super) fn same_import_scope(root: &Path, consumer: &Path, peer: &Path, modul
         && (a == b
             || (!relative(module)
                 && ResolutionScope::new(root, a) == ResolutionScope::new(root, b)))
+}
+
+/// Compare the package boundary and module mode of a physical provider across two trees.
+pub(super) fn same_provider_scope(first: &Path, second: &Path, provider: &Path) -> bool {
+    let scope = |root: &Path| {
+        for dir in provider.parent()?.ancestors() {
+            let manifest = root.join(dir).join("package.json");
+            match std::fs::read(&manifest) {
+                Ok(bytes) => {
+                    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+                    let mode = value
+                        .get("type")
+                        .map(|value| value.as_str())
+                        .unwrap_or(Some(""))?;
+                    return Some((Some(dir), mode.to_owned()));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+        Some((None, String::new()))
+    };
+    scope(first).is_some_and(|before| Some(before) == scope(second))
 }
 
 /// Check that the caller selects the same executable source as the type checker.

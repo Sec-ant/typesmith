@@ -7,9 +7,9 @@ pub(super) use symbols::{runtime_modules, symbol_kind};
 use std::{collections::BTreeSet, ops::Range, path::Path};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, ImportDeclarationSpecifier, Statement};
-use oxc_parser::Parser;
-use oxc_span::SourceType;
+use oxc_ast::ast::{Declaration, Expression, ImportDeclarationSpecifier, Statement};
+use oxc_parser::{ParseOptions, Parser};
+use oxc_span::{ContentEq, SourceType};
 
 use crate::model::Diagnostic;
 
@@ -82,6 +82,45 @@ pub(super) enum CallLocation {
 }
 
 impl ImportedCall {
+    /// Compare the binding and actual argument expressions, independently of the
+    /// surrounding assignment, local import alias, whitespace or quote style.
+    pub(super) fn same_invocation(
+        &self,
+        source: &str,
+        other: &Self,
+        other_source: &str,
+        path: &Path,
+    ) -> Option<bool> {
+        if self.module != other.module
+            || self.imported != other.imported
+            || self.arguments.len() != other.arguments.len()
+        {
+            return Some(false);
+        }
+        for (a, b) in self.arguments.iter().zip(&other.arguments) {
+            let left = &source[a.span.clone()];
+            let right = &other_source[b.span.clone()];
+            if left == right {
+                continue;
+            }
+            let arena = Allocator::default();
+            let kind = SourceType::from_path(path).ok()?;
+            let parse = |text| {
+                Parser::new(&arena, text, kind)
+                    .with_options(ParseOptions {
+                        preserve_parens: false,
+                        ..Default::default()
+                    })
+                    .parse_expression()
+                    .ok()
+            };
+            if parse(left)?.content_ne(&parse(right)?) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     fn location(&self, offset: usize) -> Option<CallLocation> {
         if self.callee.contains(&offset) {
             return Some(CallLocation::Callee);
@@ -121,6 +160,7 @@ struct Binding {
 
 #[derive(Clone)]
 pub(super) struct Import {
+    pub(super) declaration_type_only: bool,
     pub(super) module: String,
     bindings: BTreeSet<Binding>,
     pub(super) literal: Range<usize>,
@@ -128,20 +168,37 @@ pub(super) struct Import {
 }
 
 impl Import {
-    pub(super) fn matches(&self, other: &Self) -> bool {
-        self.module == other.module && self.bindings == other.bindings
+    pub(super) fn replacement(&self, source: &str, destination: &str) -> String {
+        let quote = source.as_bytes()[self.literal.start] as char;
+        destination
+            .replace('\\', "\\\\")
+            .replace(quote, &format!("\\{quote}"))
     }
 
-    pub(super) fn same_bindings(&self, other: &Self) -> bool {
+    pub(super) fn value_names(&self) -> BTreeSet<String> {
+        self.bindings
+            .iter()
+            .filter(|binding| !binding.type_only)
+            .map(|binding| binding.name.clone())
+            .collect()
+    }
+
+    pub(super) fn matches(&self, other: &Self, verbatim: bool) -> bool {
+        self.module == other.module && self.same_bindings(other, verbatim)
+    }
+
+    pub(super) fn same_bindings(&self, other: &Self, verbatim: bool) -> bool {
         self.bindings == other.bindings
+            && (!verbatim || self.declaration_type_only == other.declaration_type_only)
     }
 
-    pub(super) fn supplies(&self, other: &Self) -> bool {
-        other.bindings.iter().all(|b| {
-            self.bindings
-                .iter()
-                .any(|a| a.name == b.name && a.type_only == b.type_only)
-        })
+    pub(super) fn supplies(&self, other: &Self, verbatim: bool) -> bool {
+        (!verbatim || other.declaration_type_only || !self.declaration_type_only)
+            && other.bindings.iter().all(|b| {
+                self.bindings
+                    .iter()
+                    .any(|a| a.name == b.name && a.type_only == b.type_only)
+            })
     }
 
     pub(super) fn at(&self, source: &str, d: &Diagnostic) -> bool {
@@ -210,12 +267,7 @@ pub(super) fn imports(path: &Path, source: &str) -> Vec<Import> {
             }
             let literal = decl.source.span.start as usize..decl.source.span.end as usize;
             let module = decl.source.value.as_str();
-            // Read and replace only plain module literals; preserve the consumer's original quoting.
-            if module.is_empty()
-                || module.contains(['\'', '"', '\\'])
-                || module.chars().any(char::is_control)
-                || source.get(literal.start + 1..literal.end - 1)? != module
-            {
+            if module.is_empty() || module.chars().any(char::is_control) {
                 return None;
             }
             let mut bindings = BTreeSet::new();
@@ -233,6 +285,7 @@ pub(super) fn imports(path: &Path, source: &str) -> Vec<Import> {
                 });
             }
             (!bindings.is_empty()).then(|| Import {
+                declaration_type_only: decl.import_kind.is_type(),
                 module: module.into(),
                 bindings,
                 literal,
@@ -240,6 +293,72 @@ pub(super) fn imports(path: &Path, source: &str) -> Vec<Import> {
             })
         })
         .collect()
+}
+
+/// Named ESM exports backed by a local declaration that survives type erasure.
+pub(super) fn value_exports(path: &Path, source: &str) -> BTreeSet<String> {
+    let mut exports = BTreeSet::new();
+    let Ok(kind) = SourceType::from_path(path) else {
+        return exports;
+    };
+    let arena = Allocator::default();
+    let parsed = Parser::new(&arena, source, kind).parse();
+    if !parsed.errors.is_empty() {
+        return exports;
+    }
+    let mut locals = BTreeSet::new();
+    let mut aliases = Vec::new();
+    for statement in &parsed.program.body {
+        let (declaration, exported) = match statement {
+            Statement::ExportNamedDeclaration(item)
+                if !item.export_kind.is_type() && item.source.is_none() =>
+            {
+                aliases.extend(
+                    item.specifiers
+                        .iter()
+                        .filter(|spec| !spec.export_kind.is_type())
+                        .map(|spec| (spec.local.name().as_str(), spec.exported.name().as_str())),
+                );
+                (item.declaration.as_ref(), true)
+            }
+            _ => (statement.as_declaration(), false),
+        };
+        let mut add = |name: &str| {
+            locals.insert(name.to_owned());
+            if exported {
+                exports.insert(name.to_owned());
+            }
+        };
+        match declaration {
+            Some(Declaration::VariableDeclaration(decl)) if !decl.declare => {
+                for var in &decl.declarations {
+                    if let Some(id) = var.id.get_binding_identifier() {
+                        add(&id.name);
+                    }
+                }
+            }
+            Some(Declaration::FunctionDeclaration(decl))
+                if !decl.declare && decl.body.is_some() =>
+            {
+                if let Some(id) = &decl.id {
+                    add(&id.name);
+                }
+            }
+            Some(Declaration::ClassDeclaration(decl)) if !decl.declare => {
+                if let Some(id) = &decl.id {
+                    add(&id.name);
+                }
+            }
+            _ => {}
+        }
+    }
+    exports.extend(
+        aliases
+            .into_iter()
+            .filter(|(local, _)| locals.contains(*local))
+            .map(|(_, public)| public.to_owned()),
+    );
+    exports
 }
 
 /// Map each TS1117 location to its independently removable syntax range.
@@ -252,16 +371,10 @@ pub(super) fn duplicate_edits(
     let current = properties::inspect(path, source)?;
     let left = properties::inspect(path, parents[0])?;
     let right = properties::inspect(path, parents[1])?;
-    errors
+    let offsets = errors
         .iter()
         .filter(|error| error.code == 1117)
-        .map(|error| {
-            let pos = byte_offset(source, error.line?, error.column?)?;
-            let edit = current.edits.iter().find(|p| p.key.contains(&pos))?;
-            [&left, &right]
-                .iter()
-                .all(|p| p.names.contains(&edit.name) && !p.duplicates.contains(&edit.name))
-                .then(|| edit.removal.clone())
-        })
-        .collect()
+        .map(|error| byte_offset(source, error.line?, error.column?))
+        .collect::<Option<Vec<_>>>()?;
+    current.proven_removals(&offsets, [&left, &right])
 }

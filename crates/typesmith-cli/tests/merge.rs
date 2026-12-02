@@ -1,4 +1,5 @@
 //! Exercise merge outcomes and published Git tree IDs through the CLI.
+mod support;
 use std::{
     ffi::OsStr,
     fs,
@@ -6,29 +7,7 @@ use std::{
     process::{Command, Output},
 };
 
-fn git(root: &Path, args: &[&str]) -> Vec<u8> {
-    let result = Command::new("git")
-        .current_dir(root)
-        .args([
-            "-c",
-            "user.name=Typesmith merge",
-            "-c",
-            "user.email=merge@example.invalid",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    result.stdout
-}
+use support::git;
 
 fn commit(root: &Path, message: &str) {
     git(root, &["add", "--all"]);
@@ -36,7 +15,7 @@ fn commit(root: &Path, message: &str) {
 }
 
 fn merge(root: &Path, args: &[&str], checker: &OsStr, expected: i32) -> Output {
-    let result = Command::new(env!("CARGO_BIN_EXE_typesmith"))
+    let result = support::command(env!("CARGO_BIN_EXE_typesmith"))
         .current_dir(root)
         .args(["merge", "topic", "--checker"])
         .arg(checker)
@@ -384,7 +363,22 @@ fn implicit_directory_collision_has_conflict_details_without_unmerged_index_entr
     let root = temp.path();
     directory_rename_history(root, true);
     git(root, &["config", "merge.directoryRenames", "conflict"]);
-    let output = merge(root, &["--json"], OsStr::new("unavailable-checker"), 1);
+    // GIT_CONFIG changes "git config" output, but does not change an actual merge.
+    let override_file = root.join("alternate.config");
+    fs::write(&override_file, "[merge]\n\trenames = false\n").unwrap();
+    let output = support::command(env!("CARGO_BIN_EXE_typesmith"))
+        .current_dir(root)
+        .env("GIT_CONFIG", override_file)
+        .args([
+            "merge",
+            "topic",
+            "--json",
+            "--checker",
+            "unavailable-checker",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
     let outcome: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(outcome["status"], "conflicted");
     assert_eq!(
@@ -397,6 +391,68 @@ fn implicit_directory_collision_has_conflict_details_without_unmerged_index_entr
             .unwrap()
             .contains("y/extra.txt")
             && m.as_str().unwrap().contains("z/extra.txt"))
+    );
+}
+
+#[test]
+fn content_conflicts_and_directory_collisions_are_both_reported() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    directory_rename_history(root, true);
+    git(root, &["config", "merge.directoryRenames", "conflict"]);
+    for branch in ["topic", "ours"] {
+        git(root, &["switch", "-q", branch]);
+        fs::write(
+            root.join("app.ts"),
+            format!("export const branch = '{branch}';"),
+        )
+        .unwrap();
+        commit(root, "edit shared source");
+    }
+    let output = merge(root, &["--json"], OsStr::new("unavailable-checker"), 1);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        result["paths"],
+        serde_json::json!(["app.ts", "y/extra.txt", "z/extra.txt"])
+    );
+}
+
+#[test]
+fn a_path_created_by_directory_rename_checks_its_source_attributes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    directory_rename_history(root, false);
+    git(root, &["config", "merge.directoryRenames", "true"]);
+    fs::write(root.join(".gitattributes"), "y/extra.txt merge=example\n").unwrap();
+    commit(
+        root,
+        "select driver for a destination absent from the parent trees",
+    );
+    let output = merge(root, &["--json"], OsStr::new("unavailable-checker"), 2);
+    let result: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert!(
+        result["message"]
+            .as_str()
+            .unwrap()
+            .contains("y/extra.txt selects merge=example")
+    );
+}
+
+#[test]
+fn an_attribute_state_can_also_name_a_registered_driver() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    directory_rename_history(root, false);
+    git(root, &["config", "merge.unset.driver", "false"]);
+    fs::write(root.join(".gitattributes"), "app.ts merge=unset\n").unwrap();
+    commit(root, "select driver named unset");
+    let output = merge(root, &["--json"], OsStr::new("unavailable-checker"), 2);
+    let result: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert!(
+        result["message"]
+            .as_str()
+            .unwrap()
+            .contains("unset also names a registered driver")
     );
 }
 

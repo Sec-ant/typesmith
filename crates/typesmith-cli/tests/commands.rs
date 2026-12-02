@@ -1,15 +1,11 @@
 //! Exercise the command-line contracts used by shell and CI callers.
+mod support;
 
-use std::{
-    path::Path,
-    process::{Command, Output},
-};
+use std::{path::Path, process::Output};
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_typesmith"))
+    support::command(env!("CARGO_BIN_EXE_typesmith"))
         .current_dir(dir)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .args(args)
         .output()
         .unwrap()
@@ -83,12 +79,7 @@ fn an_untracked_package_import_map_cannot_hide_a_missing_module() {
             "track the input without a package imports map",
         ],
     ] {
-        let git = Command::new("git")
-            .current_dir(root)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(git.status.success(), "{git:?}");
+        support::git(root, args);
     }
     let checker = std::env::var("TSRS_BIN").unwrap_or_else(|_| "tsrs".into());
     let check = |workflow, project, status| {

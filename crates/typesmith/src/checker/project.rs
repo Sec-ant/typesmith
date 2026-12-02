@@ -20,11 +20,17 @@ pub(super) struct ProjectConfig {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OutputOptions {
+    #[serde(default)]
+    verbatim_module_syntax: bool,
     generate_trace: Option<String>,
     generate_cpu_profile: Option<String>,
 }
 
 impl ProjectConfig {
+    pub(super) fn verbatim_module_syntax(&self) -> bool {
+        self.compiler_options.verbatim_module_syntax
+    }
+
     pub(super) fn checkable(&self, project: &Path) -> Result<(), String> {
         if self.files.is_empty() {
             return Err(format!(
@@ -56,6 +62,10 @@ pub(super) fn config_path(root: &Path, project: &Path) -> PathBuf {
 // An include prefix can legitimately have no files yet. Resolve its existing
 // ancestors, including symlinks, before appending the missing components.
 fn resolve(path: &Path) -> Result<PathBuf, String> {
+    resolve_links(path, 40)
+}
+
+fn resolve_links(path: &Path, remaining: usize) -> Result<PathBuf, String> {
     match path.canonicalize() {
         Ok(physical) => Ok(physical),
         Err(error)
@@ -67,11 +77,19 @@ fn resolve(path: &Path) -> Result<PathBuf, String> {
             let parent = path.parent().ok_or_else(|| error.to_string())?;
             if path.is_symlink() {
                 let target = std::fs::read_link(path).map_err(|e| e.to_string())?;
-                return resolve(&parent.join(target));
+                let budget = remaining
+                    .checked_sub(1)
+                    .ok_or("too many symlinks in compiler input")?;
+                return resolve_links(&parent.join(target), budget);
             }
-            let mut physical = resolve(parent)?;
+            let mut physical = resolve_links(parent, remaining)?;
             match path.components().next_back() {
-                Some(Component::Normal(part)) => physical.push(part),
+                Some(Component::Normal(part)) => {
+                    physical.push(part);
+                    if physical.is_symlink() {
+                        return resolve_links(&physical, remaining);
+                    }
+                }
                 Some(Component::ParentDir) => {
                     physical.pop();
                 }
@@ -147,6 +165,22 @@ mod tests {
                 .scope(&root, Path::new("pkg/tsconfig.json"))
                 .unwrap()
                 .1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_component_cannot_hide_a_later_external_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("redirect")).unwrap();
+        std::os::unix::fs::symlink("missing/../redirect", root.join("generated")).unwrap();
+        assert_eq!(
+            resolve(&root.join("generated")).unwrap(),
+            outside.canonicalize().unwrap()
         );
     }
 

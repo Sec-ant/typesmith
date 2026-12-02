@@ -169,8 +169,8 @@ def configurations():
                 {"models/old.ts": None, "models/new.ts": provider, "src/peer.ts": moved},
                 {"src/consumer.ts": peer}, (("src/consumer.ts", 2307),), {"src/consumer.ts": moved})
 
-    esm = {"types": "./index.d.mts"}
-    cjs = {"types": "./index.d.cts"}
+    esm = "./index.mjs"
+    cjs = "./index.cjs"
 
     def manifest(exports):
         return json.dumps({"name": "@sample/read", "type": "module", "exports": exports})
@@ -178,17 +178,19 @@ def configurations():
     caller = "import {read} from '@sample/read/legacy';\nexport const value = read();\n"
     new = caller.replace("/legacy", "/current")
     yield Merge("conditional workspace exports",
-                {"tsconfig.json": config(module="NodeNext", moduleResolution="NodeNext"),
+                {"tsconfig.json": config(module="NodeNext", moduleResolution="NodeNext", allowJs=True),
                  ".gitignore": "node_modules/\n",
                  "packages/read/package.json": manifest({"./legacy": {"import": esm, "require": cjs}}),
-                 "packages/read/index.d.mts": "export declare function read(): string;",
-                 "packages/read/index.d.cts": "export declare function read(): number;",
+                 "packages/read/index.mjs": "export const read = () => 'workspace';",
+                 "packages/read/index.cjs": "exports.read = () => 7;",
                  "src/peer.mts": caller, "src/legacy.cts": caller + "export const count: number = value;"},
                 {"packages/read/package.json": manifest({"./legacy": {"require": cjs}, "./current": {"import": esm}}),
-                 "src/peer.mts": new},
+                 "src/peer.mts": new,
+                 "probe.mjs": "import {read} from '@sample/read/current'; import {createRequire} from 'node:module'; const req=createRequire(import.meta.url);"},
                 {"src/consumer.mts": caller + "export const title: string = value;"},
                 (("src/consumer.mts", 2307),), {"src/consumer.mts": new + "export const title: string = value;"},
-                links={"node_modules/@sample/read": "../../packages/read"})
+                links={"node_modules/@sample/read": "../../packages/read"},
+                runtime=("probe.mjs", "[read(), req('@sample/read/legacy').read()]", ["workspace", 7]))
 
     # Node can expose unrelated implementations, both typed read(): string,
     # from the import and require conditions of exactly the same specifier.
@@ -292,6 +294,7 @@ def files(root):
 
 def run_case(root, case, args):
     git(root, "init", "-q", "-b", "base")
+    git(root, "config", "core.autocrlf", "false")
     git(root, "config", "user.name", "Typesmith coverage")
     git(root, "config", "user.email", "coverage@example.invalid")
     write(root, {"tsconfig.json": config(), **case.base})

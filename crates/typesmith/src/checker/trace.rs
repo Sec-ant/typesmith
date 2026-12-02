@@ -1,7 +1,7 @@
 //! Identify the files selected for individual imports by TSRS module resolution.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufRead, BufReader, Seek},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -41,16 +41,32 @@ pub(super) fn read(
     // Full resolution traces include the dependency graph. Keep it off the heap.
     let mut trace = tempfile::tempfile().map_err(|e| format!("create resolution trace: {e}"))?;
     let writer = trace.try_clone().map_err(|e| e.to_string())?;
-    let result = output(
+    let mut result = output(
         command(executable, root, project)
             .args(["--noEmit", "--listFilesOnly", "--traceResolution"])
             .stdout(writer),
         project,
     )?;
+    trace.rewind().map_err(|e| e.to_string())?;
     if !result.status.success() || !result.stderr.is_empty() {
+        const EXCERPT: u64 = 2048;
+        (&mut trace)
+            .take(EXCERPT)
+            .read_to_end(&mut result.stdout)
+            .map_err(|e| e.to_string())?;
+        let size = trace.metadata().map_err(|e| e.to_string())?.len();
+        if size > 2 * EXCERPT {
+            result.stdout.extend_from_slice(b"\n...\n");
+            trace
+                .seek(SeekFrom::End(-(EXCERPT as i64)))
+                .map_err(|e| e.to_string())?;
+        }
+        trace
+            .take(EXCERPT)
+            .read_to_end(&mut result.stdout)
+            .map_err(|e| e.to_string())?;
         return Err(failure(&result));
     }
-    trace.rewind().map_err(|e| e.to_string())?;
     let physical_root = root.canonicalize().map_err(|e| e.to_string())?;
     let mut found: BTreeMap<&Import, Option<PathBuf>> = BTreeMap::new();
     let mut current: Option<&Import> = None;
@@ -155,6 +171,17 @@ mod tests {
         ]);
         let executable =
             PathBuf::from(std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into()));
+        let error = read(
+            &executable,
+            &root,
+            Path::new("absent-project.json"),
+            &BTreeSet::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("absent-project.json") && error.contains("TS"),
+            "{error}"
+        );
         let targets = resolutions(&executable, &root, project, &queries).unwrap();
         assert_eq!(
             targets,

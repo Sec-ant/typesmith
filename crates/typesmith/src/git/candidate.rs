@@ -144,29 +144,27 @@ fn conflict(output: &[u8]) -> Result<GitMerge, String> {
         .map(|p| git_path(p).map(Path::to_owned))
         .collect::<Result<Vec<_>, _>>()?;
     let mut messages = Vec::new();
-    if paths.is_empty() {
-        // Some directory collisions leave all index entries merged. Git's
-        // structured messages still identify the paths and explain the conflict.
-        while let Some(count) = fields.next().filter(|f| !f.is_empty()) {
-            let count = std::str::from_utf8(count)
-                .map_err(|e| e.to_string())?
-                .parse::<usize>()
-                .map_err(|e| format!("invalid Git conflict path count: {e}"))?;
-            let related = fields
-                .by_ref()
-                .take(count)
-                .map(|p| git_path(p).map(Path::to_owned))
-                .collect::<Result<Vec<_>, _>>()?;
-            let kind = fields.next().ok_or("missing Git conflict kind")?;
-            let message = fields.next().ok_or("missing Git conflict message")?;
-            if kind.starts_with(b"CONFLICT") {
-                paths.extend(related);
-                messages.push(String::from_utf8_lossy(message).trim_end().to_owned());
-            }
+    // Some directory collisions leave all index entries merged. Git's
+    // structured messages still identify the paths and explain the conflict.
+    while let Some(count) = fields.next().filter(|f| !f.is_empty()) {
+        let count = std::str::from_utf8(count)
+            .map_err(|e| e.to_string())?
+            .parse::<usize>()
+            .map_err(|e| format!("invalid Git conflict path count: {e}"))?;
+        let related = fields
+            .by_ref()
+            .take(count)
+            .map(|p| git_path(p).map(Path::to_owned))
+            .collect::<Result<Vec<_>, _>>()?;
+        let kind = fields.next().ok_or("missing Git conflict kind")?;
+        let message = fields.next().ok_or("missing Git conflict message")?;
+        if kind.starts_with(b"CONFLICT") {
+            paths.extend(related);
+            messages.push(String::from_utf8_lossy(message).trim_end().to_owned());
         }
-        paths.sort();
-        paths.dedup();
     }
+    paths.sort();
+    paths.dedup();
     Ok(GitMerge::Conflict { paths, messages })
 }
 
@@ -265,7 +263,19 @@ impl Repository {
             TreePaths::Files(paths) => paths,
             TreePaths::Submodule(path) => return Ok(GitMerge::Submodule(path)),
         };
-        check_drivers(isolated(dest), &tree, &merged_paths, None)?;
+        // Directory renames can create paths that existed in neither parent.
+        let parent_paths: std::collections::HashSet<_> = paths.split(|&b| b == 0).collect();
+        let mut new_paths = Vec::new();
+        for path in merged_paths.split(|&b| b == 0) {
+            if !path.is_empty() && !parent_paths.contains(path) {
+                new_paths.extend_from_slice(path);
+                new_paths.push(0);
+            }
+        }
+        if !new_paths.is_empty() {
+            check_driver_config(&self.root, dest, &left, &new_paths, Some(&policy))?;
+        }
+        check_drivers(isolated(dest), &tree, &merged_paths, Some(&policy))?;
         let commit = line(isolated(dest).args([
             "-c",
             "user.name=Typesmith",

@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::snapshot;
-use crate::git::Repository;
+use crate::{checker, git::Repository};
 
 const INSTALL_KEYS: &[&str] = &[
     "name",
@@ -99,7 +99,8 @@ fn installed_manifests(
                             ));
                         }
                     };
-                    if let Ok(member) = target.strip_prefix(checkout)
+                    if target.is_dir()
+                        && let Ok(member) = target.strip_prefix(checkout)
                         && !member.components().any(|c| c.as_os_str() == "node_modules")
                     {
                         manifests.insert(member.join("package.json"));
@@ -114,13 +115,11 @@ fn installed_manifests(
 // A file: dependency can be an unpacked directory or an archive. Its manifest
 // specifier can stay identical while a merge changes the installed bytes.
 fn changed_local_package(
+    checkout: &Path,
     candidate: &Repository,
     manifests: &BTreeSet<PathBuf>,
     changed: &BTreeSet<PathBuf>,
 ) -> Result<Option<String>, String> {
-    if changed.is_empty() {
-        return Ok(None);
-    }
     for (manifest, content) in candidate.sources(
         &candidate.head,
         &manifests.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
@@ -145,20 +144,23 @@ fn changed_local_package(
                 }) else {
                     continue;
                 };
-                let path = candidate
-                    .root
-                    .join(&manifest)
+                let relative = manifest
                     .parent()
                     .expect("manifest has a parent")
                     .join(local);
-                let Ok(physical) = path.canonicalize() else {
-                    return Ok(Some(format!(
-                        "{} references a local dependency missing from the candidate: {spec}",
-                        manifest.display()
-                    )));
+                let resolve = |root: &Path| match root.join(&relative).canonicalize() {
+                    Ok(physical) => Ok(physical.strip_prefix(root).ok().map(Path::to_owned)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(format!(
+                        "resolve dependency {}: {error}",
+                        relative.display()
+                    )),
                 };
-                if let Ok(path) = physical.strip_prefix(&candidate.root)
-                    && !changed.iter().any(|file| file.starts_with(path))
+                if let Some(old) = resolve(checkout)?
+                    && resolve(&candidate.root)?.as_ref() == Some(&old)
+                    && !changed
+                        .iter()
+                        .any(|file| file.starts_with(&old) || relative.starts_with(file))
                 {
                     continue;
                 }
@@ -182,7 +184,28 @@ pub(super) fn prepare(
         .into_iter()
         .chain(checkout.changed_paths(&checkout.head, None)?)
         .collect();
-    for path in changed.iter().filter(|path| installation_file(path)) {
+    let mut policies: BTreeSet<_> = changed
+        .iter()
+        .filter(|p| installation_file(p))
+        .cloned()
+        .collect();
+    let manifests = installed_manifests(&checkout.root, &roots)?;
+    // Git diffs omit untracked and ignored installation settings such as .npmrc.
+    let directories: BTreeSet<_> = manifests
+        .iter()
+        .filter_map(|path| path.parent())
+        .flat_map(|dir| dir.ancestors())
+        .collect();
+    for directory in directories {
+        for entry in fs::read_dir(checkout.root.join(directory)).map_err(|e| e.to_string())? {
+            let name = entry.map_err(|e| e.to_string())?.file_name();
+            let path = directory.join(name);
+            if installation_file(&path) {
+                policies.insert(path);
+            }
+        }
+    }
+    for path in &policies {
         let read = |root: &Path| match fs::read(root.join(path)) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -190,10 +213,12 @@ pub(super) fn prepare(
         };
         let target = read(&candidate.root)?;
         let installed = read(&checkout.root)?;
-        let same = if path.file_name().is_some_and(|name| name == "package.json") {
+        let same = if installed == target {
+            true
+        } else if path.file_name().is_some_and(|name| name == "package.json") {
             inputs(installed.as_deref())? == inputs(target.as_deref())?
         } else {
-            installed == target
+            false
         };
         if !same {
             return Ok(Some(format!(
@@ -205,12 +230,143 @@ pub(super) fn prepare(
     if roots.is_empty() {
         return Ok(None);
     }
-    let manifests = installed_manifests(&checkout.root, &roots)?;
-    if let Some(reason) = changed_local_package(candidate, &manifests, &changed)? {
+    if let Some(reason) = changed_local_package(&checkout.root, candidate, &manifests, &changed)? {
         return Ok(Some(reason));
     }
     for root in roots {
         snapshot::install(&checkout.root, &candidate.root, &root)?;
     }
     Ok(None)
+}
+
+/// Check both compiled sources and the inputs used by the compiler to expand the
+/// project. An edits mirror can be consumed after all other checker runs finish.
+pub(super) fn untracked_input(
+    executable: &Path,
+    root: &Path,
+    project: &Path,
+    origin: &Path,
+    untracked: &BTreeSet<PathBuf>,
+    mirror: Option<&tempfile::TempDir>,
+) -> Result<Option<String>, String> {
+    if untracked.is_empty() {
+        return Ok(None);
+    }
+    let reason = |path: &Path| {
+        Some(format!(
+            "the selected project uses an untracked input: {}",
+            path.display()
+        ))
+    };
+    if let Some(path) = project.ancestors().find(|path| untracked.contains(*path)) {
+        return Ok(reason(path));
+    }
+    let files = checker::source_files(executable, root, project)?;
+    for file in &files {
+        if let Some(path) = file.ancestors().find(|path| untracked.contains(*path)) {
+            return Ok(reason(path));
+        }
+    }
+    if let Some(manifest) = untracked.iter().find(|path| {
+        path.file_name().is_some_and(|name| name == "package.json")
+            && path
+                .parent()
+                .is_some_and(|dir| files.iter().any(|file| file.starts_with(dir)))
+    }) {
+        return Ok(reason(manifest));
+    }
+
+    // A JSON/JSONC key can use a Unicode escape. If its spelling could be
+    // escaped (or the config is UTF-16), defer to the compiler as well.
+    let bytes =
+        fs::read(root.join(project)).map_err(|e| format!("read {}: {e}", project.display()))?;
+    if std::str::from_utf8(&bytes)
+        .is_ok_and(|text| !text.contains("extends") && !text.contains('\\') && !text.contains('\0'))
+    {
+        return Ok(None);
+    }
+    if let Some(inputs) = checker::config_inputs(executable, origin, project)? {
+        for file in inputs {
+            for path in std::iter::once(file.clone()).chain(file.canonicalize().ok()) {
+                if let Ok(relative) = path.strip_prefix(origin)
+                    && let Some(input) = relative.ancestors().find(|part| untracked.contains(*part))
+                {
+                    return Ok(reason(input));
+                }
+            }
+        }
+        return Ok(None);
+    }
+    let owned;
+    let mirror = match mirror {
+        Some(mirror) => mirror,
+        None => {
+            owned = snapshot::copy_tree(root)?;
+            &owned
+        }
+    };
+    if !local_inheritance(mirror.path(), project)? {
+        return Ok(Some("cannot verify untracked configuration inputs: this checker does not expose its config reads and the extends chain is not entirely relative to the mirror".into()));
+    }
+    let before: serde_json::Value = checker::configuration(executable, mirror.path(), project)?;
+    snapshot::omit_untracked(mirror, untracked)?;
+    Ok(
+        checker::configuration_change(executable, mirror.path(), project, &before)?.map(|error| {
+            format!("the selected project's configuration requires an untracked input: {error}")
+        }),
+    )
+}
+
+// The CLI-only fallback can prove a relative config chain within the disposable
+// tree. An absolute or package reference could continue to read the live checkout.
+fn local_inheritance(root: &Path, project: &Path) -> Result<bool, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let mut pending = vec![root.join(project)];
+    let mut seen = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        let path = path.canonicalize().map_err(|e| e.to_string())?;
+        if !path.starts_with(&root) {
+            return Ok(false);
+        }
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok(false);
+        };
+        let Ok(config) = json5::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+        else {
+            return Ok(false);
+        };
+        let Some(extends) = config.get("extends") else {
+            continue;
+        };
+        for item in extends
+            .as_array()
+            .map_or(std::slice::from_ref(extends), Vec::as_slice)
+        {
+            let Some(relative) = item.as_str() else {
+                return Ok(false);
+            };
+            if !matches!(
+                Path::new(relative).components().next(),
+                Some(std::path::Component::CurDir | std::path::Component::ParentDir)
+            ) {
+                return Ok(false);
+            }
+            let base = path.parent().expect("config file has a directory");
+            let exact = base.join(relative);
+            let json = base.join(format!("{relative}.json"));
+            let matches: Vec<_> = [exact, json]
+                .into_iter()
+                .filter(|path| path.is_file())
+                .collect();
+            if matches.len() != 1 {
+                return Ok(false);
+            }
+            pending.extend(matches);
+        }
+    }
+    Ok(true)
 }

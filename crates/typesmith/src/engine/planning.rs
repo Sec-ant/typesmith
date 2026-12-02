@@ -6,16 +6,17 @@ use std::{
 use super::{
     adapters,
     patch::{Edit, Edits, read_source},
+    providers::Evidence,
 };
 use crate::{
     git::{Repository, safe_relative},
     model::Diagnostic,
-    recovery::{History, Migration},
+    recovery::History,
     rewrite,
 };
 
 pub(super) enum Plan {
-    Edits(Edits, BTreeSet<Migration>),
+    Edits(Edits, Evidence),
     Manual(&'static str),
 }
 
@@ -25,6 +26,7 @@ pub(super) fn plan(
     project: &Path,
     roots: &BTreeSet<PathBuf>,
     executable: &Path,
+    verbatim_module_syntax: bool,
 ) -> Result<Plan, String> {
     if diagnostics.iter().any(|d| {
         !matches!(d.code, 2307 | 2305 | 1117 | 2345)
@@ -44,8 +46,8 @@ pub(super) fn plan(
         return Ok(Plan::Manual("the parents have no unique merge base"));
     };
     let arguments: Vec<_> = diagnostics.iter().filter(|d| d.code == 2345).collect();
-    let mut call_changes = if arguments.is_empty() {
-        BTreeMap::new()
+    let (mut call_changes, bindings) = if arguments.is_empty() {
+        (BTreeMap::new(), BTreeSet::new())
     } else if let Some(changes) =
         adapters::infer(repo, project, executable, &arguments, roots, base, &parents)?
     {
@@ -116,14 +118,14 @@ pub(super) fn plan(
                     "diagnostic does not identify a supported named import",
                 ));
             };
-            let Some(migration) = history.destination(path, import)? else {
+            let Some(migration) = history.destination(path, import, verbatim_module_syntax)? else {
                 return Ok(Plan::Manual(
                     "merge parents do not identify a unique matching import migration",
                 ));
             };
             replacements.push((
                 (import.literal.start + 1, import.literal.end - 1),
-                migration.module.clone(),
+                import.replacement(&original, &migration.module),
             ));
             migrations.insert(migration);
         }
@@ -150,5 +152,11 @@ pub(super) fn plan(
             },
         );
     }
-    Ok(Plan::Edits(edits, migrations))
+    Ok(Plan::Edits(
+        edits,
+        Evidence {
+            migrations,
+            bindings,
+        },
+    ))
 }

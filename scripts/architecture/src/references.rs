@@ -195,7 +195,7 @@ struct References<'a> {
 }
 
 impl References<'_> {
-    fn record(&mut self, path: &[String]) {
+    fn record(&mut self, path: &[String], import: bool) {
         let Some(first) = path.first() else {
             return;
         };
@@ -218,12 +218,14 @@ impl References<'_> {
         let Some(name) = path.get(offset) else { return };
         // A function and a module can have the same name in different namespaces.
         // Intermediate path components resolve in Rust's type/module namespace.
-        if offset + 1 < path.len() && self.exports.modules.contains(name) {
+        if self.exports.modules.contains(name) && (offset + 1 < path.len() || import) {
             self.layers.insert(name.clone());
-        } else {
-            self.layers
-                .insert(self.exports.symbols.get(name).unwrap_or(name).clone());
+            if offset + 1 < path.len() {
+                return;
+            }
         }
+        self.layers
+            .insert(self.exports.symbols.get(name).unwrap_or(name).clone());
     }
 
     // syn treats macro arguments as opaque. Inspect token paths inside them without
@@ -256,7 +258,7 @@ impl References<'_> {
                 position += 3;
             }
             if path.len() > 1 {
-                self.record(&path);
+                self.record(&path, false);
             }
         }
     }
@@ -304,7 +306,7 @@ impl<'ast> Visit<'ast> for References<'_> {
         let mut paths = Vec::new();
         bindings(&item.tree, &mut Vec::new(), &mut paths);
         for (path, _) in paths {
-            self.record(&path);
+            self.record(&path, true);
         }
     }
 
@@ -315,6 +317,7 @@ impl<'ast> Visit<'ast> for References<'_> {
                 .iter()
                 .map(|segment| segment.ident.to_string())
                 .collect::<Vec<_>>(),
+            false,
         );
         visit::visit_path(self, path);
     }
@@ -430,6 +433,16 @@ mod tests {
             pub use crate::Repair as Action;
         })
         .unwrap();
+        assert_eq!(
+            references(
+                &syn::parse_quote! {use crate::ops as both; fn f(_: both::Repair) { both(); }},
+                vec!["recovery".into()],
+                &exports,
+                false,
+                Vec::new(),
+            ),
+            Names::from(["checker".into(), "ops".into()])
+        );
         for (src, origin) in [
             ("fn f() { crate::ops(); }", "checker"),
             ("fn f(_: crate::ops::Repair) {}", "ops"),

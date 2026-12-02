@@ -1,8 +1,12 @@
 //! Run the project checker and preserve its complete, location-aware diagnostics.
 
 use crate::model::Diagnostic;
+mod diagnostics;
+use diagnostics::{parse_diagnostics, parse_header, repeats_error};
 mod inputs;
 mod project;
+mod protocol;
+mod provenance;
 mod rename;
 mod solution;
 pub(super) use rename::{Site, symbol_edit};
@@ -12,6 +16,14 @@ use project::ProjectConfig;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+pub(super) fn config_inputs(
+    executable: &Path,
+    root: &Path,
+    project: &Path,
+) -> Result<Option<BTreeSet<PathBuf>>, String> {
+    provenance::config_inputs(executable, root, project)
+}
 
 pub(super) fn resolve_executable(directory: &Path, executable: &Path) -> Result<PathBuf, String> {
     if executable.components().count() > 1 {
@@ -25,6 +37,7 @@ pub(super) fn resolve_executable(directory: &Path, executable: &Path) -> Result<
 }
 
 pub(super) struct CheckReport {
+    pub(super) verbatim_module_syntax: bool,
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) roots: BTreeSet<PathBuf>,
     pub(super) external_roots: bool,
@@ -38,6 +51,7 @@ pub(super) fn inspect(
     let (config, diagnostics) = run_check(executable, root, project)?;
     let (roots, external_roots) = config.scope(root, project)?;
     Ok(CheckReport {
+        verbatim_module_syntax: config.verbatim_module_syntax(),
         diagnostics,
         roots,
         external_roots,
@@ -81,19 +95,70 @@ fn output(cmd: &mut Command, project: &Path) -> Result<Output, String> {
     })
 }
 
-fn checked_config(executable: &Path, root: &Path, project: &Path) -> Result<ProjectConfig, String> {
-    // Use the compiler's expanded configuration to support JSONC, extends, and globs.
-    // A solution config can otherwise return status 0 without checking its references.
-    let expanded = output(
+fn expand(executable: &Path, root: &Path, project: &Path) -> Result<Output, String> {
+    output(
         command(executable, root, project).arg("--showConfig"),
         project,
-    )?;
+    )
+}
+
+pub(super) fn configuration<T: serde::de::DeserializeOwned>(
+    executable: &Path,
+    root: &Path,
+    project: &Path,
+) -> Result<T, String> {
+    let expanded = expand(executable, root, project)?;
     if !expanded.status.success() || !expanded.stderr.is_empty() {
         return Err(failure(&expanded));
     }
-    let config: ProjectConfig = serde_json::from_slice(&expanded.stdout).map_err(|error| {
+    serde_json::from_slice(&expanded.stdout).map_err(|error| {
         format!("expected a JSON project configuration from tsrs --showConfig: {error}")
-    })?;
+    })
+}
+
+/// Return the change reported by the compiler when potential config inputs have
+/// been removed. A failed process or an unrecognized response remains an error.
+pub(super) fn configuration_change(
+    executable: &Path,
+    root: &Path,
+    project: &Path,
+    previous: &serde_json::Value,
+) -> Result<Option<String>, String> {
+    let reported = |process: &Output| -> Result<Option<String>, String> {
+        if !process.stderr.is_empty() || !matches!(process.status.code(), Some(0..=2)) {
+            return Err(failure(process));
+        }
+        if process.status.success() {
+            return Ok(None);
+        }
+        String::from_utf8_lossy(&process.stdout)
+            .lines()
+            .find(|line| parse_header(line, root).is_some())
+            .map(|line| Some(line.to_owned()))
+            .ok_or_else(|| failure(process))
+    };
+    let expanded = expand(executable, root, project)?;
+    if let Some(error) = reported(&expanded)? {
+        return Ok(Some(error));
+    }
+    let parsed: ProjectConfig =
+        serde_json::from_slice(&expanded.stdout).map_err(|e| e.to_string())?;
+    if let Err(error) = parsed.checkable(project) {
+        return Ok(Some(error));
+    }
+    // --showConfig can succeed despite an unreadable nested extends target,
+    // including when every option it supplied has already been overridden.
+    if let Some(error) = reported(&list_output(executable, root, project, false)?)? {
+        return Ok(Some(error));
+    }
+    let updated: serde_json::Value =
+        serde_json::from_slice(&expanded.stdout).map_err(|e| e.to_string())?;
+    Ok((previous != &updated).then(|| "the expanded configuration changed".into()))
+}
+
+fn checked_config(executable: &Path, root: &Path, project: &Path) -> Result<ProjectConfig, String> {
+    // A solution config can return status 0 without checking its references.
+    let config: ProjectConfig = configuration(executable, root, project)?;
     config.checkable(project)?;
     Ok(config)
 }
@@ -101,20 +166,6 @@ fn checked_config(executable: &Path, root: &Path, project: &Path) -> Result<Proj
 fn is_json(file: &Path) -> bool {
     file.extension()
         .is_some_and(|e| e == "json" || e == "jsonc")
-}
-
-fn repeats_error(list: &Output, root: &Path, errors: &[Diagnostic], global: bool) -> bool {
-    String::from_utf8_lossy(&list.stdout)
-        .lines()
-        .filter_map(|line| parse_header(line, root))
-        .any(|observed| {
-            observed.file.is_none() == global
-                && errors.iter().any(|d| {
-                    d.code == observed.code
-                        && d.file == observed.file
-                        && d.message.lines().next() == observed.message.lines().next()
-                })
-        })
 }
 
 // The compiler's source list also reports syntax errors in imported JSON.
@@ -142,6 +193,10 @@ fn inherited_config_error(
     let list = output(
         command(exe, root, &config).args([
             "--listFilesOnly",
+            "--diagnostics",
+            "false",
+            "--extendedDiagnostics",
+            "false",
             "--traceResolution",
             "false",
             "--explainFiles",
@@ -152,7 +207,7 @@ fn inherited_config_error(
     if !list.stderr.is_empty() || !matches!(list.status.code(), Some(0..=2)) {
         return Err(failure(&list));
     }
-    Ok(!list.status.success() && repeats_error(&list, root, errors, false))
+    repeats_error(&list, root, errors, false)
 }
 
 /// Resolve the requested importer/specifier pairs in a single TSRS trace.
@@ -223,7 +278,7 @@ fn run_check(
                 root,
                 &diagnostics,
                 true,
-            ))
+            )?)
     {
         return Err(failure(&result));
     }
@@ -239,13 +294,13 @@ pub(super) fn external_sources(
     inputs::external(executable, root, project)
 }
 
-fn listing(
+fn list_output(
     executable: &Path,
     root: &Path,
     project: &Path,
     explain: bool,
-) -> Result<String, String> {
-    let listing = output(
+) -> Result<Output, String> {
+    output(
         command(executable, root, project).args([
             "--listFilesOnly",
             "--noEmit",
@@ -259,7 +314,16 @@ fn listing(
             if explain { "true" } else { "false" },
         ]),
         project,
-    )?;
+    )
+}
+
+fn listing(
+    executable: &Path,
+    root: &Path,
+    project: &Path,
+    explain: bool,
+) -> Result<String, String> {
+    let listing = list_output(executable, root, project, explain)?;
     if !listing.status.success() || !listing.stderr.is_empty() {
         return Err(failure(&listing));
     }
@@ -311,68 +375,9 @@ fn failure(output: &Output) -> String {
     )
 }
 
-fn parse_diagnostics(text: &str, root: &Path) -> Result<Vec<Diagnostic>, String> {
-    let mut diagnostics: Vec<Diagnostic> = Vec::new();
-    for line in text.lines().filter(|line| !line.is_empty()) {
-        if let Some(diagnostic) = parse_header(line, root) {
-            diagnostics.push(diagnostic);
-        } else if line.starts_with(char::is_whitespace)
-            && let Some(previous) = diagnostics.last_mut()
-        {
-            previous.message.push('\n');
-            previous.message.push_str(line);
-        } else {
-            return Err(format!("unrecognized tsrs diagnostic output: {line}"));
-        }
-    }
-    Ok(diagnostics)
-}
-
-fn parse_header(line: &str, root: &Path) -> Option<Diagnostic> {
-    let parse = |file, line, column, body: &str| {
-        let (code, message) = body.split_once(": ")?;
-        Some(Diagnostic {
-            file,
-            line,
-            column,
-            code: code.parse().ok()?,
-            message: message.to_owned(),
-        })
-    };
-    if let Some(body) = line.strip_prefix("error TS") {
-        return parse(None, None, None, body);
-    }
-    line.match_indices("): error TS")
-        .find_map(|(offset, delimiter)| {
-            let location = &line[..offset];
-            let (file, position) = location.rsplit_once('(')?;
-            let (row, column) = position.split_once(',')?;
-            let row = row.parse::<usize>().ok().filter(|row| *row > 0)?;
-            let column = column.parse::<usize>().ok().filter(|column| *column > 0)?;
-            let path = Path::new(file);
-            parse(
-                Some(path.strip_prefix(root).unwrap_or(path).to_owned()),
-                Some(row),
-                Some(column),
-                &line[offset + delimiter.len()..],
-            )
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn preserves_header_like_text_inside_paths_and_messages() {
-        let name = "src/a): error TS b.ts";
-        let message = "Cannot find module 'f(1,2): error TS2305: odd'.";
-        let text = format!("{name}(1,2): error TS2307: {message}");
-        let diag = parse_header(&text, Path::new(".")).unwrap();
-        assert_eq!(diag.file.as_deref(), Some(Path::new(name)));
-        assert_eq!(diag.code, 2307);
-        assert_eq!(diag.message, message);
-    }
 
     #[test]
     fn projects_with_references_must_select_their_own_roots() {
@@ -386,22 +391,6 @@ mod tests {
         };
         assert!(project(&["app.ts"]).is_ok());
         assert!(project(&[]).is_err());
-    }
-
-    #[test]
-    fn preserves_global_errors_and_chained_messages() {
-        let mut diagnostics = parse_diagnostics(
-            "error TS6053: No inputs.\r\nsrc/(a, b).ts(1,21): error TS2322: Type differs.\r\n  Property 'x' is missing.\r\n",
-            Path::new("."),
-        )
-        .unwrap();
-        let located = diagnostics.pop().unwrap();
-        assert_eq!(located.file.as_deref(), Some(Path::new("src/(a, b).ts")));
-        assert_eq!((located.line, located.column), (Some(1), Some(21)));
-        assert_eq!(located.message, "Type differs.\n  Property 'x' is missing.");
-        assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].file, None);
-        assert_eq!(diagnostics[0].code, 6053);
     }
 
     #[test]
@@ -444,17 +433,6 @@ mod tests {
             let files = source_files(&executable, &root, project).unwrap();
             assert!(files.contains(Path::new("pkg/shadow.ts")));
             assert!(files.contains(Path::new("pkg/imported.ts")));
-        }
-    }
-
-    #[test]
-    fn rejects_truncated_or_unrecognized_output() {
-        for line in [
-            "Found zero errors",
-            "src/a.ts(0,10): error TS2322: Cannot locate",
-            "error TS2322: Type differs.\nchecker crashed",
-        ] {
-            assert!(parse_diagnostics(line, Path::new(".")).is_err());
         }
     }
 }

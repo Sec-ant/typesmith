@@ -12,6 +12,7 @@ use oxc_ast::{
 use oxc_parser::Parser;
 use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
+use oxc_syntax::symbol::SymbolId;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SymbolKind {
@@ -72,6 +73,20 @@ fn object_key(object: &ObjectExpression<'_>, old: &str, new: &str) -> Option<usi
         }
     }
     found
+}
+
+fn visible_to_eval(sem: &Semantic<'_>, binding: SymbolId) -> bool {
+    let scope = sem.scoping();
+    if !scope
+        .scope_flags(scope.symbol_scope_id(binding))
+        .contains_direct_eval()
+    {
+        return false;
+    }
+    let name = scope.symbol_name(binding);
+    sem.nodes().iter().any(|node|
+        matches!(node.kind(),AstKind::CallExpression(c) if !c.optional && c.callee.is_specific_id("eval"))
+        && scope.find_binding(node.scope_id(),name)==Some(binding))
 }
 
 fn bound_object(
@@ -145,9 +160,29 @@ pub(crate) fn runtime_modules(
         for node in sem.nodes().iter() {
             match node.kind() {
                 AstKind::ObjectExpression(object) => {
-                    if let Some(key) = object_key(object, old, new) {
-                        proven.insert(key);
+                    let Some(key) = object_key(object, old, new) else {
+                        continue;
+                    };
+                    if !edits.contains(&key) {
+                        continue;
                     }
+                    match sem.nodes().parent_kind(node.id()) {
+                        AstKind::VariableDeclarator(d) => {
+                            let binding = d.id.get_binding_identifier()?.symbol_id.get()?;
+                            if visible_to_eval(sem, binding) {
+                                return None;
+                            }
+                        }
+                        _ if sem
+                            .scoping()
+                            .scope_flags(sem.scoping().root_scope_id())
+                            .contains_direct_eval() =>
+                        {
+                            return None;
+                        }
+                        _ => (),
+                    }
+                    proven.insert(key);
                 }
                 AstKind::StaticMemberExpression(member)
                     if member.property.name == old
@@ -176,7 +211,13 @@ pub(crate) fn runtime_modules(
                             && !s.import_kind.is_type()
                         {
                             proven.insert(pos);
-                            bindings.insert(s.local.symbol_id.get()?);
+                            let binding = s.local.symbol_id.get()?;
+                            if edits.contains(&(s.local.span.start as usize))
+                                && visible_to_eval(sem, binding)
+                            {
+                                return None;
+                            }
+                            bindings.insert(binding);
                             modules.insert(d.source.value.to_string());
                         }
                     }
@@ -203,7 +244,11 @@ pub(crate) fn runtime_modules(
         for node in sem.nodes().iter() {
             match node.kind() {
                 AstKind::BindingIdentifier(id) if declaration == Some(id.span.start as usize) => {
-                    bindings.insert(id.symbol_id.get()?);
+                    let binding = id.symbol_id.get()?;
+                    if visible_to_eval(sem, binding) {
+                        return None;
+                    }
+                    bindings.insert(binding);
                 }
                 AstKind::IdentifierReference(id)
                     if edits.contains(&(id.span.start as usize))

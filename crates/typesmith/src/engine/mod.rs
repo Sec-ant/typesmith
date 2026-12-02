@@ -68,27 +68,7 @@ pub(super) fn verify(
     let untracked = if target == Target::Candidate {
         Default::default()
     } else {
-        repo.untracked_sources()?
-    };
-    let untracked_input = |root: &Path| -> Result<Option<String>, String> {
-        if untracked.is_empty() {
-            return Ok(None);
-        }
-        let files = checker::source_files(executable, root, project)?;
-        let input = untracked.iter().find(|path| {
-            files.contains(*path)
-                || path.as_path() == project
-                || (path.file_name().is_some_and(|name| name == "package.json")
-                    && path.parent().is_some_and(|directory| {
-                        files.iter().any(|file| file.starts_with(directory))
-                    }))
-        });
-        Ok(input.map(|path| {
-            format!(
-                "the selected project uses an untracked input: {}",
-                path.display()
-            )
-        }))
+        repo.untracked_files()?
     };
     if diagnostics.is_empty() {
         if target == Target::Candidate
@@ -98,7 +78,9 @@ pub(super) fn verify(
                 "the selected project imports sources outside the isolated Git tree".into(),
             );
         }
-        if let Some(reason) = untracked_input(&repo.root)? {
+        if let Some(reason) = environment::untracked_input(
+            executable, &repo.root, project, &repo.root, &untracked, None,
+        )? {
             return unresolved(&reason);
         }
         return Ok(RepairOutcome::Clean);
@@ -106,7 +88,14 @@ pub(super) fn verify(
     if report.external_roots {
         return unresolved("cannot verify changes to a project with roots outside the checkout");
     }
-    let (edits, migrations) = match plan(repo, &diagnostics, project, &report.roots, executable)? {
+    let (edits, migrations) = match plan(
+        repo,
+        &diagnostics,
+        project,
+        &report.roots,
+        executable,
+        report.verbatim_module_syntax,
+    )? {
         Plan::Manual(reason) => match renames::infer(repo, project, executable, &diagnostics)? {
             Some(edits) => (edits, Default::default()),
             None => return unresolved(reason),
@@ -156,13 +145,27 @@ pub(super) fn verify(
             candidate_diagnostics,
         });
     }
-    if let Some(reason) = untracked_input(preview)? {
-        return unresolved(&reason);
-    }
     if checker::external_sources(executable, preview, project)? {
         return unresolved("the candidate imports sources outside the checkout");
     }
-    if let Some(reason) = providers::verify(repo, preview, executable, project, &migrations)? {
+    if let Some(reason) = providers::verify(
+        repo,
+        preview,
+        executable,
+        project,
+        &migrations,
+        candidate.verbatim_module_syntax,
+    )? {
+        return unresolved(&reason);
+    }
+    if let Some(reason) = environment::untracked_input(
+        executable,
+        preview,
+        project,
+        &repo.root,
+        &untracked,
+        scratch.as_ref(),
+    )? {
         return unresolved(&reason);
     }
     let patch = patch::unified(&edits);

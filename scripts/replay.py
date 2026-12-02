@@ -17,7 +17,10 @@ import time
 
 
 def command(root, *args, expected=0, stdin=None):
-    result = subprocess.run(args, cwd=root, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    result = subprocess.run(args, cwd=root, env=env, input=stdin,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if expected is not None and result.returncode != expected:
         raise RuntimeError(f"{args!r} exited {result.returncode}, expected {expected}\n{result.stdout}")
     return result
@@ -34,7 +37,7 @@ def write(root, files):
             path.unlink()
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content)
+            path.write_bytes(content.encode("utf-8"))
 
 
 def commit(root, name):
@@ -49,12 +52,17 @@ class Case:
     right: dict
     code: int
     fix: dict
+    count: int = 1
+
+    @property
+    def codes(self):
+        return [self.code] * self.count
 
 
 def migrations():
     config = {"compilerOptions": {"module": "ESNext", "moduleResolution": "bundler",
                                  "strict": True, "noEmit": True, "types": [], "lib": ["es5"],
-                                 "paths": {"@demo/*": ["./providers/*"]}}}
+                                 "paths": {}}}
     common = {"tsconfig.json": json.dumps(config), "package.json": '{"private":true}\n'}
     provider = "export const label = 'sample';\nexport function read() { return label; }\n"
 
@@ -64,14 +72,17 @@ def migrations():
     old, new = reference("@demo/old"), reference("@demo/new")
     witness = "apps/work/existing.ts"
     consumer = "apps/new/reader.ts"
-    base = {**common, "providers/old.ts": provider, witness: old}
-    left = {"providers/old.ts": None, "providers/new.ts": provider, witness: new}
+    base = {**common, ".gitignore": "node_modules/\n", "providers/old/old.ts": provider, witness: old}
+    left = {"providers/old/old.ts": None, "providers/new/new.ts": provider, witness: new}
     right = {consumer: old}
     # Git paths are bytes on Unix. An unrelated file can mention the module name.
     if sys.platform.startswith("linux"):
         note = os.fsdecode(b"notes-\xff.md")
         base[note] = "'@demo/old'\n"
         left[note] = "'@demo/new'\n"
+    for name in ["old", "new", "alt"]:
+        base[f"providers/{name}/package.json"] = json.dumps({"name": f"@demo/{name}", "type": "module",
+                                                             "exports": f"./{name}.ts"})
     yield "package migration", Case(base, left, right, 2307, {consumer: new})
 
     large_base = dict(base)
@@ -86,7 +97,7 @@ def migrations():
                                     "apps/new/package.json": '{}\n'}, left, right, 2307, {})
     yield "two destinations", Case({**base, "apps/work/second.ts": old,
                                      ".gitattributes": "apps/work/second.ts -diff\n"},
-                                    {**left, "providers/alt.ts": provider,
+                                    {**left, "providers/alt/alt.ts": provider,
                                      "apps/work/second.ts": reference("@demo/alt")}, right, 2307, {})
 
     before = "import { read } from './api';\nexport const value = read();\n"
@@ -107,6 +118,38 @@ def migrations():
         {"state.ts": base_object.replace("  first", "  scale: 10,\n  first")},
         {"state.ts": base_object.replace("};", "  scale: 20,\n};")}, 1117, {})
 
+    # One side combines two formerly separate objects. The other side added
+    # the matching property only to the second object.
+    boundary = "};\nexport const other = {\n"
+    split = base_object.replace("  third:", boundary + "  third:")
+    joined = split.replace(boundary, "").replace("  first:", "  scale: 10,\n  first:")
+    misplaced = split.replace("  fourth: 4,", "  fourth: 4,\n  scale: 10,")
+    yield "same property on other object", Case(
+        {**common, "state.ts": split}, {"state.ts": joined}, {"state.ts": misplaced}, 1117, {})
+
+    left = base_object.replace("  first:", "  scale: 10,\n  first:")
+    for label, trivia in (("line break", "\n  "), ("comment", " /* keep, including punctuation */\n  ")):
+        right = base_object.replace("  fourth:", "  scale: 10" + trivia + ", fourth:")
+        fixed = (left.replace("  fourth:", "  " + trivia + " fourth:")
+                 if label == "comment" else left.replace("  fourth:", "   fourth:"))
+        yield "duplicate before " + label, Case(
+            {**common, "state.ts": base_object}, {"state.ts": left}, {"state.ts": right},
+            1117, {"state.ts": fixed})
+
+    for label, template, additions in (
+        ("default export key", base_object.replace("export const state =", "export default"), ("alpha: 10",)),
+        ("multiple keys on one object", base_object, ("alpha: 10", "beta: 20")),
+    ):
+        fields = "".join(f"  {entry},\n" for entry in additions)
+        first = template.replace("  first:", fields + "  first:")
+        last = template.replace("};", fields + "};")
+        yield label, Case({**common, "state.ts": template}, {"state.ts": first}, {"state.ts": last},
+                          1117, {"state.ts": first}, count=len(additions))
+        if len(additions) > 1:
+            yield "one of two duplicate values differs", Case(
+                {**common, "state.ts": template}, {"state.ts": first},
+                {"state.ts": last.replace("beta: 20", "beta: 30")}, 1117, {}, count=len(additions))
+
 
 def check(root, compiler, codes):
     result = command(root, compiler, "--project", "tsconfig.json", "--pretty", "false", "--noEmit", expected=None)
@@ -117,6 +160,7 @@ def check(root, compiler, codes):
 
 def history(root, case, compilers):
     git(root, "init", "-q", "-b", "base")
+    git(root, "config", "core.autocrlf", "false")
     git(root, "config", "user.name", "Typesmith replay")
     git(root, "config", "user.email", "replay@example.invalid")
     write(root, case.base)
@@ -130,7 +174,7 @@ def history(root, case, compilers):
     git(root, "switch", "-q", "migration")
     git(root, "-c", "commit.gpgsign=false", "merge", "--no-ff", "-qm", "merge both changes", "consumer")
     for compiler in compilers:
-        check(root, compiler, [case.code])
+        check(root, compiler, case.codes)
 
 
 def check_changed_config(root, repair):
@@ -139,8 +183,8 @@ def check_changed_config(root, repair):
     changed = json.loads(original)
     changed["compilerOptions"]["paths"]["@demo/new"] = ["./providers/other.ts"]
     alternative = root / "providers" / "other.ts"
-    alternative.write_text("export const label = 'unrelated'; export const read = () => label;\n")
-    config.write_text(json.dumps(changed))
+    alternative.write_bytes(b"export const label = 'unrelated'; export const read = () => label;\n")
+    config.write_bytes(json.dumps(changed).encode("utf-8"))
     result = command(root, *repair, "--write", "--json", expected=1)
     if json.loads(result.stdout)["status"] != "unresolved":
         raise RuntimeError("An uncommitted resolution change was accepted")
@@ -151,6 +195,11 @@ def check_changed_config(root, repair):
 
 
 def replay(root, name, case, args):
+    if "providers/old/package.json" in case.base:
+        scope = root / "node_modules/@demo"
+        scope.mkdir(parents=True)
+        for package in ("old", "new", "alt"):
+            (scope / package).symlink_to(f"../../providers/{package}", target_is_directory=True)
     history(root, case, (args.checker, args.tsc))
     repair = [args.typesmith, "repair", "--project", "tsconfig.json", "--checker", args.checker]
     if name == "package migration":
@@ -159,7 +208,7 @@ def replay(root, name, case, args):
     preview_times = []
     for _ in range(args.runs):
         start = time.perf_counter()
-        check(root, args.checker, [case.code])
+        check(root, args.checker, case.codes)
         check_times.append(time.perf_counter() - start)
         start = time.perf_counter()
         preview = command(root, *repair, "--diff", expected=0 if case.fix else 1)
@@ -184,7 +233,7 @@ def replay(root, name, case, args):
         if (root / path).read_bytes() != expected.encode():
             raise RuntimeError(f"Unexpected patch for {path}")
     for compiler in (args.checker, args.tsc):
-        check(root, compiler, [] if case.fix else [case.code])
+        check(root, compiler, [] if case.fix else case.codes)
     return statistics.median(check_times), statistics.median(preview_times)
 
 

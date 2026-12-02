@@ -62,6 +62,37 @@ fn mirror(root: &Path, destination: &Path, start: &Path, dependencies: bool) -> 
     Ok(())
 }
 
+/// Remove Git's untracked paths from a disposable mirror without following links.
+pub(super) fn omit_untracked(
+    mirror: &TempDir,
+    paths: &std::collections::BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    let root = mirror.path().canonicalize().map_err(|e| e.to_string())?;
+    for relative in paths {
+        if !crate::git::safe_relative(relative) {
+            return Err(format!("invalid untracked path: {}", relative.display()));
+        }
+        let path = root.join(relative);
+        let parent = path.parent().expect("nonempty relative path");
+        if parent.canonicalize().map_err(|e| at(parent, e))? != parent {
+            return Err(format!(
+                "untracked path has a symlink ancestor: {}",
+                relative.display()
+            ));
+        }
+        let kind = fs::symlink_metadata(&path)
+            .map_err(|e| at(&path, e))?
+            .file_type();
+        if kind.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        }
+        .map_err(|e| at(&path, e))?;
+    }
+    Ok(())
+}
+
 /// Find installation roots corresponding to directories in the actual Git candidate.
 pub(super) fn installations(source: &Path, destination: &Path) -> Result<Vec<PathBuf>, String> {
     let mut dirs = Vec::new();
@@ -126,25 +157,40 @@ fn at(path: &Path, error: io::Error) -> String {
 fn copy_link(source: &Path, copy: &Path, root: &Path, destination: &Path) -> io::Result<()> {
     let target = fs::read_link(source)?;
     let original = source.parent().expect("entry has a parent").join(&target);
-    let mut lexical = PathBuf::new();
-    for component in original.components() {
-        if component == Component::ParentDir {
-            lexical.pop();
-        } else {
-            lexical.push(component);
-        }
-    }
-    // Preserve the intermediate link (e.g. node_modules/api -> ../current).
-    // The candidate may point "current" at another tracked workspace.
-    let target = match lexical.strip_prefix(root) {
-        Ok(_) if target.is_relative() => target,
-        Ok(relative) => destination.join(relative),
-        Err(_) => {
-            let physical = original.canonicalize().unwrap_or(lexical);
-            match physical.strip_prefix(root) {
-                Ok(relative) => destination.join(relative),
-                Err(_) => physical,
+    // A parent step is resolved after the preceding symlink by the filesystem.
+    // Keep workspace aliases intact unless the path first leaves the checkout.
+    let stays_inside = original.strip_prefix(root).is_ok_and(|relative| {
+        let mut prefix = root.to_owned();
+        for part in relative.components() {
+            prefix.push(part);
+            if part == Component::ParentDir
+                && !prefix.canonicalize().is_ok_and(|dir| dir.starts_with(root))
+            {
+                return false;
             }
+        }
+        true
+    });
+    let target = if stays_inside {
+        if target.is_relative() {
+            target
+        } else {
+            destination.join(
+                original
+                    .strip_prefix(root)
+                    .expect("path starts inside checkout"),
+            )
+        }
+    } else {
+        let physical = match original.canonicalize() {
+            Ok(physical) => physical,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => original,
+            Err(error) => return Err(error),
+        };
+        if let Ok(relative) = physical.strip_prefix(root) {
+            destination.join(relative)
+        } else {
+            physical
         }
     };
     #[cfg(unix)]
@@ -202,6 +248,40 @@ mod tests {
         );
         assert_eq!(fs::read(root.join("workspace/src.ts")).unwrap(), b"before");
         assert_eq!(fs::read(deps.join("shared.ts")).unwrap(), b"before");
+    }
+
+    #[test]
+    fn absolute_links_keep_parent_traversal_after_an_intermediate_symlink() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("nested/deep")).unwrap();
+        fs::write(root.join("nested/lib.ts"), "selected").unwrap();
+        fs::write(root.join("lib.ts"), "other").unwrap();
+        symlink("nested/deep", root.join("alias")).unwrap();
+        symlink(root.join("alias/../lib.ts"), root.join("entry.ts")).unwrap();
+        let preview = copy_tree(&root).unwrap();
+        replace(preview.path(), Path::new("nested/lib.ts"), "preview").unwrap();
+        assert_eq!(
+            fs::read(preview.path().join("entry.ts")).unwrap(),
+            b"preview"
+        );
+        assert_eq!(fs::read(root.join("entry.ts")).unwrap(), b"selected");
+    }
+
+    #[test]
+    fn a_link_which_leaves_and_reenters_the_checkout_returns_to_the_preview() {
+        let enclosing = tempfile::tempdir().unwrap();
+        let root = enclosing.path().canonicalize().unwrap().join("repo");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("helper.ts"), "source").unwrap();
+        symlink(root.join("../repo/helper.ts"), root.join("absolute.ts")).unwrap();
+        symlink("../repo/helper.ts", root.join("relative.ts")).unwrap();
+        let preview = copy_tree(&root).unwrap();
+        replace(preview.path(), Path::new("helper.ts"), "preview").unwrap();
+        for link in ["absolute.ts", "relative.ts"] {
+            assert_eq!(fs::read(preview.path().join(link)).unwrap(), b"preview");
+            assert_eq!(fs::read(root.join(link)).unwrap(), b"source");
+        }
     }
 
     #[test]

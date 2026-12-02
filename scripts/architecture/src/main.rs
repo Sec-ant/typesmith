@@ -60,6 +60,25 @@ fn source_files(
     Ok(())
 }
 
+fn redirects_module(meta: &syn::Meta) -> syn::Result<bool> {
+    if meta.path().is_ident("path") {
+        return Ok(true);
+    }
+    if let syn::Meta::List(list) = meta
+        && list.path.is_ident("cfg_attr")
+    {
+        let arguments = list.parse_args_with(
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+        )?;
+        for attribute in arguments.iter().skip(1) {
+            if redirects_module(attribute)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 // Ignore unused filesystem aliases, but never certify a module whose contents
 // were skipped by the source inventory.
 fn declared_links(items: &[syn::Item], directory: &Path) -> Result<(), Box<dyn Error>> {
@@ -67,6 +86,15 @@ fn declared_links(items: &[syn::Item], directory: &Path) -> Result<(), Box<dyn E
         let syn::Item::Mod(module) = item else {
             continue;
         };
+        for attribute in &module.attrs {
+            if redirects_module(&attribute.meta)? {
+                return Err(format!(
+                    "module {} uses #[path] outside the conventional source layout",
+                    module.ident
+                )
+                .into());
+            }
+        }
         let child = directory.join(module.ident.to_string());
         if let Some((_, items)) = &module.content {
             declared_links(items, &child)?;
@@ -209,6 +237,22 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("architecture: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirects_cannot_move_declared_modules_outside_the_source_inventory() {
+        for source in [
+            r#"#[path="../foreign.rs"] mod hidden;"#,
+            r#"#[cfg_attr(test, cfg_attr(unix, path="foreign.rs"))] mod hidden;"#,
+        ] {
+            let file = syn::parse_file(source).unwrap();
+            assert!(declared_links(&file.items, Path::new("src")).is_err());
         }
     }
 }

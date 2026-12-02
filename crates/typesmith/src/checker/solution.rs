@@ -83,6 +83,10 @@ fn configuration_failed(
             let listing = output(
                 command(executable, root, config).args([
                     "--listFilesOnly",
+                    "--diagnostics",
+                    "false",
+                    "--extendedDiagnostics",
+                    "false",
                     "--traceResolution",
                     "false",
                     "--explainFiles",
@@ -93,7 +97,7 @@ fn configuration_failed(
             if !listing.stderr.is_empty() || !matches!(listing.status.code(), Some(0..=2)) {
                 return Err(failure(&listing));
             }
-            if repeats_error(&listing, root, errors, true) {
+            if repeats_error(&listing, root, errors, true)? {
                 return Ok(true);
             }
         }

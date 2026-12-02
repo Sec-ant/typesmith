@@ -4,7 +4,18 @@ use std::{fs, path::Path, process::Command};
 use typesmith::{RepairOptions, RepairOutcome, repair};
 
 fn git(root: &Path, args: &[&str]) -> Vec<u8> {
-    let result = Command::new("git")
+    let mut command = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(key);
+        }
+    }
+    let result = command
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .current_dir(root)
         .args([
             "-c",
