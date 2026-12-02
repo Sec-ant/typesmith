@@ -50,10 +50,10 @@ const METRICS: Case = Case {
     module: "metrics",
     old: "export function rate(label: string, arg: { score: number } | number) {\n const n = typeof arg === 'number' ? arg : arg.score;\n return label + n;\n}\n",
     new: "export function rate(label: string, { score: n }: { score: number }) {\n return label + n;\n}\n",
-    peer: "import {rate} from './metrics'; export const previous = rate('existing', 2);",
-    migrated: "import {rate} from './metrics'; export const previous = rate('existing', { score: 2 });",
-    consumer: "import {rate as measure} from './metrics'; export const next = measure('next', 0x16);",
-    expected: "import {rate as measure} from './metrics'; export const next = measure('next', { score: 0x16 });",
+    peer: "import {\\u0072ate as score} from './metrics'; export const previous = score('existing', 2);",
+    migrated: "import {\\u0072ate as score} from './metrics'; export const previous = score('existing', { score: 2 });",
+    consumer: "import {\\u0072ate as measure} from './metrics'; export const next = measure('next', 0x16);",
+    expected: "import {\\u0072ate as measure} from './metrics'; export const next = measure('next', { score: 0x16 });",
 };
 
 fn history(root: &Path, cases: &[&Case], incoming: &str, negative: Option<&str>) {
@@ -143,4 +143,149 @@ fn a_different_provider_shadowed_binding_or_nonliteral_union_is_left_intact() {
         assert_eq!(result["diagnostics"][0]["code"], 2345);
         assert_eq!(fs::read(path).unwrap(), before);
     }
+}
+
+#[test]
+#[ignore = "requires TSRS and Node; just replay supplies the pinned executable"]
+fn separately_mapped_runtime_code_cannot_prove_a_javascript_implementation_adapted() {
+    for (caller, peer, path_override) in [
+        ("#caller", "#caller", false),
+        ("#caller", "#peer", false),
+        ("#caller", "#caller", true),
+        ("example", "example", true),
+        ("./api.js", "./api.js", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-qb", "base"]);
+        let mut config: serde_json::Value = serde_json::from_str(CONFIG).unwrap();
+        config["compilerOptions"]["module"] = "NodeNext".into();
+        config["compilerOptions"]["moduleResolution"] = "nodenext".into();
+        let (provider, javascript, package) = match caller {
+            "./api.js" => {
+                config["compilerOptions"]["moduleSuffixes"] = serde_json::json!([".native", ""]);
+                ("api.native.ts", "api.js", r#"{"type":"module"}"#)
+            }
+            "example" => {
+                fs::create_dir(root.join("contract")).unwrap();
+                fs::write(
+                    root.join("contract/package.json"),
+                    r#"{"type":"module","name":"another-package"}"#,
+                )
+                .unwrap();
+                (
+                    "contract/api.ts",
+                    "legacy.mjs",
+                    r#"{"type":"module","name":"example","exports":"./legacy.mjs"}"#,
+                )
+            }
+            _ if path_override => (
+                "storage.ts",
+                "legacy.mjs",
+                r##"{"type":"module","imports":{"#caller":"./legacy.mjs"}}"##,
+            ),
+            _ => (
+                "storage.ts",
+                "legacy.mjs",
+                r##"{"type":"module","imports":{"#caller":{"types":"./storage.ts","default":"./legacy.mjs"},"#peer":{"types":"./storage.ts","default":"./intended.mjs"}}}"##,
+            ),
+        };
+        if path_override {
+            config["compilerOptions"]["paths"] =
+                serde_json::json!({(caller): [format!("./{provider}")]});
+        }
+        fs::write(root.join("tsconfig.json"), config.to_string()).unwrap();
+        fs::write(root.join("package.json"), package).unwrap();
+        fs::write(
+            root.join(javascript),
+            "export const save = x => typeof x === 'string' ? x.length : -1;",
+        )
+        .unwrap();
+        fs::write(
+            root.join("intended.mjs"),
+            "export const save = x => typeof x === 'string' ? x.length : x.path.length;",
+        )
+        .unwrap();
+        fs::write(root.join(provider), STORAGE.old).unwrap();
+        fs::write(
+            root.join("peer.ts"),
+            STORAGE.peer.replace("./storage", peer),
+        )
+        .unwrap();
+        commit(root, "declare related types for different runtime modules");
+        git(root, &["switch", "-qc", "migration"]);
+        fs::write(root.join(provider), STORAGE.new).unwrap();
+        fs::write(
+            root.join("peer.ts"),
+            STORAGE.migrated.replace("./storage", peer),
+        )
+        .unwrap();
+        commit(root, "change the type-side implementation and its peer");
+        git(root, &["switch", "-qc", "consumer", "base"]);
+        // JS-compatible text is executed in the probe below without requiring a TS loader.
+        let before = STORAGE.consumer.replace("./storage", caller);
+        fs::write(root.join("consumer.ts"), &before).unwrap();
+        commit(root, "call the real scalar-only runtime entry");
+        git(root, &["merge", "--no-ff", "-qm", "combine", "migration"]);
+        let run = |source: &str| {
+            let result = Command::new("node")
+                .current_dir(root)
+                .args([
+                    "--input-type=module",
+                    "-e",
+                    &format!("{source}; console.log(next)"),
+                ])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            String::from_utf8(result.stdout).unwrap()
+        };
+        assert_eq!(run(&before), "3\n");
+        assert_eq!(run(&STORAGE.expected.replace("./storage", caller)), "-1\n");
+        let (code, result) = repair(root);
+        assert_eq!(code, 1, "{result}");
+        assert_eq!(result["diagnostics"][0]["code"], 2345);
+        assert_eq!(
+            fs::read_to_string(root.join("consumer.ts")).unwrap(),
+            before
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires TSRS; just replay supplies the pinned executable"]
+fn composes_proven_argument_and_duplicate_repairs_in_one_file() {
+    // Each parent adds the same default at a different location. The consumer
+    // also starts calling the provider whose old scalar entry point is removed.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-qb", "base"]);
+    fs::write(root.join("tsconfig.json"), CONFIG).unwrap();
+    fs::write(root.join("storage.ts"), STORAGE.old).unwrap();
+    fs::write(root.join("peer.ts"), STORAGE.peer).unwrap();
+    let client = root.join("client.ts");
+    let base = "import {save} from './storage';\nexport const settings = {\n  a: 1,\n  b: 2,\n  c: 3,\n  d: 4,\n};\n";
+    fs::write(&client, base).unwrap();
+    commit(root, "publish defaults and scalar storage API");
+
+    git(root, &["switch", "-qc", "migration"]);
+    fs::write(root.join("storage.ts"), STORAGE.new).unwrap();
+    fs::write(root.join("peer.ts"), STORAGE.migrated).unwrap();
+    let donor = base.replace("  a:", "  policy: {},\n  a:");
+    fs::write(&client, &donor).unwrap();
+    commit(root, "migrate callers and add a default");
+
+    git(root, &["switch", "-qc", "consumer", "base"]);
+    let caller = base.replace("};", "  policy: {},\n};");
+    fs::write(&client, caller + "export const next = save('new');\n").unwrap();
+    commit(root, "add a scalar call and a default");
+    git(root, &["merge", "--no-ff", "-qm", "assemble", "migration"]);
+
+    let (code, result) = repair(root);
+    assert_eq!(code, 0, "{result}");
+    assert_eq!(result["status"], "repaired");
+    assert_eq!(
+        fs::read_to_string(client).unwrap(),
+        donor + "export const next = save({ path: 'new' });\n"
+    );
 }

@@ -9,7 +9,7 @@ pub(super) struct PolicyChanges {
     packages: Vec<(PathBuf, Value, Value)>,
 }
 
-fn package_name(specifier: &str) -> &str {
+pub(super) fn package_name(specifier: &str) -> &str {
     let mut boundaries = specifier.match_indices('/');
     if specifier.starts_with('@') {
         boundaries.next();

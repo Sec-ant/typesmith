@@ -3,7 +3,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::patch::{Edit, Edits, read_source};
+use super::{
+    adapters,
+    patch::{Edit, Edits, read_source},
+};
 use crate::{
     git::{Repository, safe_relative},
     model::Diagnostic,
@@ -21,9 +24,11 @@ pub(super) fn plan(
     diagnostics: &[Diagnostic],
     project: &Path,
     roots: &BTreeSet<PathBuf>,
+    executable: &Path,
 ) -> Result<Plan, String> {
     if diagnostics.iter().any(|d| {
-        !matches!(d.code, 2307 | 2305 | 1117) || !d.file.as_deref().is_some_and(safe_relative)
+        !matches!(d.code, 2307 | 2305 | 1117 | 2345)
+            || !d.file.as_deref().is_some_and(safe_relative)
     }) {
         return Ok(Plan::Manual(
             "the project has diagnostics outside the supported repair rules",
@@ -37,6 +42,18 @@ pub(super) fn plan(
     let bases = repo.bases(&parents[0], &parents[1])?;
     let [base] = bases.as_slice() else {
         return Ok(Plan::Manual("the parents have no unique merge base"));
+    };
+    let arguments: Vec<_> = diagnostics.iter().filter(|d| d.code == 2345).collect();
+    let mut call_changes = if arguments.is_empty() {
+        BTreeMap::new()
+    } else if let Some(changes) =
+        adapters::infer(repo, project, executable, &arguments, roots, base, &parents)?
+    {
+        changes
+    } else {
+        return Ok(Plan::Manual(
+            "the parents do not establish a unique argument migration",
+        ));
     };
     let mut history = History::new(repo, base.clone(), parents.clone(), project, roots);
     let mut by_file: BTreeMap<&Path, Vec<&Diagnostic>> = BTreeMap::new();
@@ -61,7 +78,15 @@ pub(super) fn plan(
             ));
         }
         let imports = rewrite::imports(path, &original);
-        let mut replacements = BTreeMap::new();
+        let mut replacements = Vec::new();
+        if let Some((source, calls)) = call_changes.remove(path) {
+            if source != original {
+                return Ok(Plan::Manual(
+                    "the diagnostic source changed while planning edits",
+                ));
+            }
+            replacements.extend(calls);
+        }
         if errors.iter().any(|e| e.code == 1117) {
             let (Some(left), Some(right)) = (
                 repo.source(&parents[0], path)?,
@@ -79,10 +104,13 @@ pub(super) fn plan(
                 ));
             };
             for span in removals {
-                replacements.insert((span.start, span.end), String::new());
+                replacements.push(((span.start, span.end), String::new()));
             }
         }
-        for error in errors.iter().filter(|error| error.code != 1117) {
+        for error in errors
+            .iter()
+            .filter(|error| matches!(error.code, 2307 | 2305))
+        {
             let Some(import) = imports.iter().find(|i| i.at(&original, error)) else {
                 return Ok(Plan::Manual(
                     "diagnostic does not identify a supported named import",
@@ -93,11 +121,22 @@ pub(super) fn plan(
                     "merge parents do not identify a unique matching import migration",
                 ));
             };
-            replacements.insert(
+            replacements.push((
                 (import.literal.start + 1, import.literal.end - 1),
                 migration.module.clone(),
-            );
+            ));
             migrations.insert(migration);
+        }
+        replacements.sort();
+        replacements.dedup();
+        if replacements.windows(2).any(|pair| {
+            let ((_, end), _) = &pair[0];
+            let ((start, _), _) = &pair[1];
+            end > start
+        }) {
+            return Ok(Plan::Manual(
+                "verified rules propose overlapping source edits",
+            ));
         }
         let mut candidate = original.clone();
         for ((start, end), new) in replacements.into_iter().rev() {

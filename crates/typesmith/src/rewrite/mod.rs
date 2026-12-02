@@ -1,6 +1,8 @@
 mod arguments;
 mod calls;
 mod properties;
+mod symbols;
+pub(super) use symbols::{runtime_modules, symbol_kind};
 
 use std::{collections::BTreeSet, ops::Range, path::Path};
 
@@ -80,8 +82,7 @@ pub(super) enum CallLocation {
 }
 
 impl ImportedCall {
-    pub(super) fn location(&self, source: &str, diagnostic: &Diagnostic) -> Option<CallLocation> {
-        let offset = byte_offset(source, diagnostic.line?, diagnostic.column?)?;
+    fn location(&self, offset: usize) -> Option<CallLocation> {
         if self.callee.contains(&offset) {
             return Some(CallLocation::Callee);
         }
@@ -90,6 +91,21 @@ impl ImportedCall {
             .position(|arg| arg.span.start == offset)
             .map(CallLocation::Argument)
     }
+}
+
+/// Find a unique call or argument at the checker's UTF-16 position.
+pub(super) fn locate_call(
+    calls: &[ImportedCall],
+    source: &str,
+    diagnostic: &Diagnostic,
+) -> Option<(usize, CallLocation)> {
+    let offset = byte_offset(source, diagnostic.line?, diagnostic.column?)?;
+    let mut matches = calls
+        .iter()
+        .enumerate()
+        .filter_map(|(index, call)| call.location(offset).map(|location| (index, location)));
+    let found = matches.next()?;
+    matches.next().is_none().then_some(found)
 }
 
 pub(super) fn imported_calls(path: &Path, source: &str) -> Vec<ImportedCall> {

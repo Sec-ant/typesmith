@@ -8,6 +8,7 @@ use crate::{
     checker::{self, Site},
     git::Repository,
     model::Diagnostic,
+    rewrite,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -34,7 +35,9 @@ fn tokens(text: &str) -> impl Iterator<Item = (usize, &str)> {
         let first = chars.next()?;
         let start = at;
         at += first.len_utf8();
-        if oxc_syntax::identifier::is_identifier_part(first) {
+        if first == '\r' && text[at..].starts_with('\n') {
+            at += 1;
+        } else if oxc_syntax::identifier::is_identifier_part(first) {
             for c in chars.take_while(|c| oxc_syntax::identifier::is_identifier_part(*c)) {
                 at += c.len_utf8();
             }
@@ -101,16 +104,44 @@ fn shape(repo: &Repository, base: &str, donor: &str) -> Result<Option<Rename>, S
     }))
 }
 
-fn compatible_text(original: &str, renamed: &str, merged: &str) -> bool {
+// Git's clean filter may store LF while checkouts expose CRLF. Compare logical
+// EOL tokens but always build the candidate from the working file's separators.
+fn logical(token: &str) -> &str {
+    if token == "\r\n" { "\n" } else { token }
+}
+
+fn merged_text(original: &str, renamed: &str, merged: &str) -> Option<String> {
     let (mut original, mut renamed, mut merged) =
         (tokens(original), tokens(renamed), tokens(merged));
+    let mut text = String::new();
     loop {
         match (original.next(), renamed.next(), merged.next()) {
-            (None, None, None) => return true,
-            (Some((_, a)), Some((_, b)), Some((_, c))) if c == a || c == b => (),
-            _ => return false,
+            (None, None, None) => return Some(text),
+            (Some((_, _)), Some((_, b)), Some((_, c))) if logical(b) == logical(c) => {
+                text.push_str(c)
+            }
+            (Some((_, a)), Some((_, b)), Some((_, c))) if logical(a) == logical(c) => {
+                text.push_str(b)
+            }
+            _ => return None,
         }
     }
+}
+
+fn blob_matches(blob: &str, checkout: &str) -> bool {
+    blob == checkout || (checkout.contains("\r\n") && blob == checkout.replace("\r\n", "\n"))
+}
+
+fn read_inputs(root: &Path, tracked: &Sources) -> Result<Option<Sources>, String> {
+    let mut result = BTreeMap::new();
+    for (path, blob) in tracked {
+        let text = read_source(root, path)?;
+        if !blob_matches(blob, &text) {
+            return Ok(None);
+        }
+        result.insert(path.clone(), text);
+    }
+    Ok(Some(result))
 }
 
 fn checkout(
@@ -123,6 +154,9 @@ fn checkout(
     repo.checkout_revision(revision, root)?;
     let historical = Repository::open(root, revision)?;
     if environment::prepare(repo, &historical)?.is_some() {
+        return Ok(false);
+    }
+    if !root.join(project).exists() {
         return Ok(false);
     }
     let report = checker::inspect(exe, root, project)?;
@@ -150,22 +184,22 @@ fn project_edits(
     }
     let mut edits = Edits::new();
     for (file, next) in desired {
-        let current = &merged[file];
-        if current == next {
-            continue;
-        }
-        if !compatible_text(&originals[file], next, current)
-            || read_source(&repo.root, file)? != *current
-        {
+        let current = read_source(&repo.root, file)?;
+        if !blob_matches(&merged[file], &current) {
             return Ok(None);
         }
-        edits.insert(
-            file.clone(),
-            Edit {
-                original: current.clone(),
-                candidate: next.clone(),
-            },
-        );
+        let Some(candidate) = merged_text(&originals[file], next, &current) else {
+            return Ok(None);
+        };
+        if candidate != current {
+            edits.insert(
+                file.clone(),
+                Edit {
+                    original: current,
+                    candidate,
+                },
+            );
+        }
     }
     let relevant = diagnostics
         .iter()
@@ -197,19 +231,40 @@ fn replay(
     if !checkout(repo, base, baseline.path(), exe, project)? {
         return Ok(None);
     }
+    let Some(before) = read_inputs(baseline.path(), &rename.before)? else {
+        return Ok(None);
+    };
+    let blob = &rename.before[&rename.anchor.path];
+    let checked = &before[&rename.anchor.path];
+    let Some(offset) = tokens(blob)
+        .zip(tokens(checked))
+        .find_map(|((a, _), (b, _))| (a == rename.anchor.offset).then_some(b))
+    else {
+        return Ok(None);
+    };
+    let anchor = Site {
+        path: rename.anchor.path.clone(),
+        offset,
+    };
     let Some(origin) = checker::symbol_edit(
         exe,
         baseline.path(),
         project,
-        &rename.anchor,
+        &anchor,
         &rename.old,
         &rename.new,
     )?
     else {
         return Ok(None);
     };
-    if origin.files != rename.after
-        || !install(baseline.path(), &rename.before, &origin.files)?
+    if origin.files.len() != rename.after.len()
+        || !origin.files.iter().all(|(p, text)| {
+            rename
+                .after
+                .get(p)
+                .is_some_and(|blob| blob_matches(blob, text))
+        })
+        || !install(baseline.path(), &before, &origin.files)?
         || !checker::check(exe, baseline.path(), project)?.is_empty()
     {
         return Ok(None);
@@ -231,6 +286,10 @@ fn replay(
     if !checkout(repo, consumer, root, exe, project)? {
         return Ok(None);
     }
+    let actual_decl = read_source(root, &origin.declaration.path)?;
+    if !actual_decl.starts_with(&before[&origin.declaration.path]) {
+        return Ok(None);
+    }
     let Some(forward) = checker::symbol_edit(
         exe,
         root,
@@ -249,6 +308,41 @@ fn replay(
     let originals = repo.sources(consumer, &paths)?;
     if originals.len() != paths.len() {
         return Ok(None);
+    }
+    let Some(originals) = read_inputs(root, &originals)? else {
+        return Ok(None);
+    };
+    let site = &forward.declaration;
+    let Some(kind) = rewrite::symbol_kind(&site.path, &originals[&site.path], site.offset) else {
+        return Ok(None);
+    };
+    let mut modules = BTreeSet::new();
+    for (path, sites) in &forward.sites {
+        let Some(dependencies) = rewrite::runtime_modules(
+            path,
+            &originals[path],
+            sites,
+            (path == &site.path).then_some(site.offset),
+            kind,
+            (&rename.old, &rename.new),
+        ) else {
+            return Ok(None);
+        };
+        modules.extend(
+            dependencies
+                .into_iter()
+                .map(|module| (path.clone(), module)),
+        );
+    }
+    if !modules.is_empty() {
+        let targets = checker::resolutions(exe, root, project, &modules)?;
+        for (file, module) in &modules {
+            if targets.get(&(file.clone(), module.clone())) != Some(&site.path)
+                || !crate::recovery::runtime_provider(root, file, module, &site.path)
+            {
+                return Ok(None);
+            }
+        }
     }
     let Some(edits) = project_edits(repo, consumer, &originals, &forward.files, diagnostics)?
     else {

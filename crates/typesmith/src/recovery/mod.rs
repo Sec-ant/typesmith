@@ -1,5 +1,6 @@
 //! Attribute a broken import to one parent and a matching migration to the other.
 mod policy;
+mod runtime;
 
 use policy::PolicyChanges;
 use std::{
@@ -210,6 +211,42 @@ impl<'a> History<'a> {
                 witnesses,
             }))
     }
+}
+
+/// Compare two users of the same module spelling under the project's resolution rules.
+pub(super) fn same_import_scope(root: &Path, consumer: &Path, peer: &Path, module: &str) -> bool {
+    let (Some(a), Some(b)) = (consumer.parent(), peer.parent()) else {
+        return false;
+    };
+    module_mode(consumer) == module_mode(peer)
+        && (a == b
+            || (!relative(module)
+                && ResolutionScope::new(root, a) == ResolutionScope::new(root, b)))
+}
+
+/// Check that the caller selects the same executable source as the type checker.
+pub(super) fn runtime_provider(
+    root: &Path,
+    importer: &Path,
+    module: &str,
+    provider: &Path,
+) -> bool {
+    runtime::matches(root, importer, module, provider)
+}
+
+/// Retain history queries whose package and compiler resolution policies survived the merge.
+pub(super) fn stable_imports(
+    repo: &Repository,
+    revision: &str,
+    project: &Path,
+    imports: &mut BTreeSet<(PathBuf, String)>,
+) -> Result<(), String> {
+    let policy = PolicyChanges::read(repo, revision, project)?;
+    imports.retain(|(path, module)| {
+        path.parent()
+            .is_some_and(|dir| policy.compatible(dir, module, module))
+    });
+    Ok(())
 }
 
 // An explicit ESM or CommonJS extension fixes the resolution mode. Ordinary

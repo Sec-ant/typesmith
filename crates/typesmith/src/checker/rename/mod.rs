@@ -1,8 +1,9 @@
 //! Query a bound declaration and its exact identifier edits in a selected project.
+mod projects;
 mod session;
 
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,9 +23,10 @@ pub(crate) struct SymbolEdit {
     pub(crate) declaration: Site,
     pub(crate) renamed: Site,
     pub(crate) files: BTreeMap<PathBuf, String>,
+    pub(crate) sites: BTreeMap<PathBuf, BTreeSet<usize>>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 struct Position {
     line: usize,
     character: usize,
@@ -135,7 +137,7 @@ impl<'a> Positions<'a> {
         (units == position.character).then_some(start + line.len())
     }
 
-    fn point(&self, index: usize) -> Option<Value> {
+    fn point(&self, index: usize) -> Option<Position> {
         let line = self
             .starts
             .partition_point(|start| *start <= index)
@@ -145,7 +147,10 @@ impl<'a> Positions<'a> {
             .get(self.starts[line]..index)?
             .encode_utf16()
             .count();
-        Some(json!({"line":line,"character":column}))
+        Some(Position {
+            line,
+            character: column,
+        })
     }
 }
 
@@ -183,6 +188,29 @@ fn documents(value: Value) -> Option<Vec<(String, Vec<TextEdit>)>> {
     Some(list)
 }
 
+// An unopened file can appear to belong to the anchor's project even when its
+// own default project uses different path mappings. Request project info only
+// after opening it, as an editor would.
+fn open_document(session: &mut Session, file: &str, path: &Path, text: &str) -> Result<(), String> {
+    let language = if path.extension().is_some_and(|v| v == "tsx") {
+        "typescriptreact"
+    } else {
+        "typescript"
+    };
+    session.notify("textDocument/didOpen", json!({"textDocument":{
+        "uri":file,"languageId":language,"version":1,"text":text.strip_prefix('\u{feff}').unwrap_or(text)
+    }}))
+}
+
+fn owns(session: &mut Session, file: &str, config: &Path) -> Result<bool, String> {
+    let info = session.request("custom/projectInfo", json!({"textDocument":{"uri":file}}))?;
+    Ok(info["configFilePath"]
+        .as_str()
+        .and_then(|value| Path::new(value).canonicalize().ok())
+        .as_deref()
+        == Some(config))
+}
+
 pub(crate) fn symbol_edit(
     executable: &Path,
     root: &Path,
@@ -192,20 +220,10 @@ pub(crate) fn symbol_edit(
     new: &str,
 ) -> Result<Option<SymbolEdit>, String> {
     let root = root.canonicalize().map_err(|e| e.to_string())?;
-    // TSRS opens the nearest tsconfig.json for an LSP document. Custom configurations
-    // and sources owned by a different nested project need explicit project selection.
-    let config = root.join(project);
+    let config = super::project::config_path(&root, project)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
     let src = root.join(&anchor.path);
-    if src
-        .ancestors()
-        .skip(1)
-        .map(|p| p.join("tsconfig.json"))
-        .find(|p| p.is_file())
-        .as_deref()
-        != Some(&config)
-    {
-        return Ok(None);
-    }
     let allowed = super::source_files(executable, &root, project)?;
     if !allowed.contains(&anchor.path) {
         return Ok(None);
@@ -219,15 +237,10 @@ pub(crate) fn symbol_edit(
         return Ok(None);
     };
     let mut session = Session::open(executable, &root, &root_uri)?;
-    let language = if src.extension().is_some_and(|v| v == "tsx") {
-        "typescriptreact"
-    } else {
-        "typescript"
-    };
-    session.notify(
-        "textDocument/didOpen",
-        json!({"textDocument":{"uri":uri,"languageId":language,"version":1,"text":source.strip_prefix('\u{feff}').unwrap_or(&source)}}),
-    )?;
+    open_document(&mut session, &uri, &src, &source)?;
+    if !owns(&mut session, &uri, &config)? {
+        return Ok(None);
+    }
     let location = session.request(
         "textDocument/definition",
         json!({"textDocument":{"uri":uri},"position":position}),
@@ -239,23 +252,43 @@ pub(crate) fn symbol_edit(
         return Ok(None);
     };
     let original = fs::read_to_string(root.join(&decl)).map_err(|e| e.to_string())?;
+    if decl != anchor.path {
+        open_document(&mut session, decl_uri, &decl, &original)?;
+        if !owns(&mut session, decl_uri, &config)? {
+            return Ok(None);
+        }
+    }
     let Some(decl_offset) = Positions::new(&original).offset(at) else {
         return Ok(None);
     };
     if !original[decl_offset..].starts_with(old) {
         return Ok(None);
     }
-    let result=session.request("textDocument/rename", json!({"textDocument":{"uri":decl_uri},"position":{"line":at.line,"character":at.character},"newName":new}))?;
+    let result = session.request(
+        "textDocument/rename",
+        json!({"textDocument":{"uri":decl_uri},"position":at,"newName":new}),
+    )?;
     let Some(docs) = documents(result) else {
         return Ok(None);
     };
-    let mut files = BTreeMap::new();
-    let mut renamed = None;
-    for (uri, changes) in docs {
-        let Some(file) = local(&root, &uri, &allowed) else {
+    let mut sources = Vec::new();
+    for (file_uri, changes) in docs {
+        let Some(file) = local(&root, &file_uri, &allowed) else {
             return Ok(None);
         };
         let original = fs::read_to_string(root.join(&file)).map_err(|e| e.to_string())?;
+        if file != anchor.path && file != decl {
+            open_document(&mut session, &file_uri, &file, &original)?;
+        }
+        sources.push((file_uri, file, original, changes));
+    }
+    let mut files = BTreeMap::new();
+    let mut renamed = None;
+    let mut sites = BTreeMap::new();
+    for (file_uri, file, original, changes) in sources {
+        if !owns(&mut session, &file_uri, &config)? {
+            return Ok(None);
+        }
         let positions = Positions::new(&original);
         let mut ranges = Vec::new();
         for edit in changes {
@@ -268,8 +301,18 @@ pub(crate) fn symbol_edit(
             if edit.new_text != new || original.get(start..end) != Some(old) {
                 return Ok(None);
             }
+            // Rename searches other projects too. A definition request at this
+            // occurrence checks which declaration the selected project binds.
+            let target = session.request(
+                "textDocument/definition",
+                json!({"textDocument":{"uri":file_uri},"position":edit.range.start}),
+            )?;
+            if one_location(&target) != Some((decl_uri, at)) {
+                return Ok(None);
+            }
             ranges.push(start..end);
         }
+        sites.insert(file.clone(), ranges.iter().map(|r| r.start).collect());
         ranges.sort_by_key(|s| s.start);
         let mut next = String::new();
         let mut last = 0;
@@ -292,6 +335,9 @@ pub(crate) fn symbol_edit(
             return Ok(None);
         }
     }
+    if !projects::exclusive(executable, &root, &config, &files.keys().cloned().collect())? {
+        return Ok(None);
+    }
     Ok(renamed.map(|renamed| SymbolEdit {
         declaration: Site {
             path: decl,
@@ -299,5 +345,6 @@ pub(crate) fn symbol_edit(
         },
         renamed,
         files,
+        sites,
     }))
 }

@@ -23,7 +23,9 @@ fn git(root: &Path, args: &[&str]) {
 
 fn commit(root: &Path, message: &str, files: &[(&str, &str)]) {
     for (path, text) in files {
-        fs::write(root.join(path), text).unwrap();
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
     }
     git(root, &["add", "-A"]);
     git(root, &["commit", "-qm", message]);
@@ -39,24 +41,34 @@ struct History<'a> {
 }
 
 fn check(case: History<'_>) {
+    let config = r#"{"compilerOptions":{"strict":true,"module":"esnext","moduleResolution":"bundler","types":[],"lib":["es5"]}}"#;
+    check_project(
+        case,
+        "tsconfig.json",
+        "new consumer.ts",
+        &[("tsconfig.json", config)],
+    );
+}
+
+fn check_project(case: History<'_>, project: &str, file: &str, project_files: &[(&str, &str)]) {
+    check_history(case, project, file, project_files, &[]);
+}
+
+fn check_history(
+    case: History<'_>,
+    project: &str,
+    file: &str,
+    project_files: &[(&str, &str)],
+    introduced: &[(&str, &str)],
+) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("repo é");
     fs::create_dir(&root).unwrap();
-    let file = "new consumer.ts";
     let checker = std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into());
     git(&root, &["init", "-qb", "main"]);
-    commit(
-        &root,
-        "base",
-        &[
-            ("api.ts", case.api),
-            ("peer.ts", case.peer),
-            (
-                "tsconfig.json",
-                r#"{"compilerOptions":{"strict":true,"module":"esnext","moduleResolution":"bundler","types":[],"lib":["es5"]}}"#,
-            ),
-        ],
-    );
+    let mut files = project_files.to_vec();
+    files.extend([("api.ts", case.api), ("peer.ts", case.peer)]);
+    commit(&root, "base", &files);
     git(&root, &["branch", "consumer"]);
     commit(
         &root,
@@ -64,10 +76,12 @@ fn check(case: History<'_>) {
         &[("api.ts", case.donor_api), ("peer.ts", case.donor_peer)],
     );
     git(&root, &["switch", "-q", "consumer"]);
+    let mut changes = introduced.to_vec();
+    changes.push((file, case.fresh));
     commit(
         &root,
         "add a consumer of the original declaration",
-        &[(file, case.fresh)],
+        &changes,
     );
     git(&root, &["switch", "-q", "main"]);
     git(
@@ -77,7 +91,7 @@ fn check(case: History<'_>) {
     let invoke = |mode: &str| {
         Command::new(env!("CARGO_BIN_EXE_typesmith"))
             .current_dir(&root)
-            .args(["repair", mode, "--json", "--checker"])
+            .args(["repair", mode, "--json", "--project", project, "--checker"])
             .arg(&checker)
             .output()
             .unwrap()
@@ -116,7 +130,7 @@ fn check(case: History<'_>) {
     if case.expected.is_some() {
         let output = Command::new(checker)
             .current_dir(&root)
-            .args(["--project", "tsconfig.json", "--noEmit"])
+            .args(["--project", project, "--noEmit"])
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -164,9 +178,9 @@ fn migrates_member_access_and_contextual_object_keys_only_for_the_declaring_type
         donor_api: "export interface Job { execute: string }\n",
         peer: "import type {Job} from './api';\nexport const existing:Job={run:'yes'};\n",
         donor_peer: "import type {Job} from './api';\nexport const existing:Job={execute:'yes'};\n",
-        fresh: "import type {Job} from './api';\nexport const item:Job={run:'new'};\nexport const result=item.run;\nexport const other={run:'keep'};\n",
+        fresh: "import type {Job} from './api';\nconst item:Job={run:'new'};\nexport const result=item.run;\nexport const other={run:'keep'};\n",
         expected: Some(
-            "import type {Job} from './api';\nexport const item:Job={execute:'new'};\nexport const result=item.execute;\nexport const other={run:'keep'};\n",
+            "import type {Job} from './api';\nconst item:Job={execute:'new'};\nexport const result=item.execute;\nexport const other={run:'keep'};\n",
         ),
     });
 }
@@ -261,5 +275,188 @@ fn applies_only_the_missing_calls_in_a_partially_migrated_file() {
     assert_eq!(
         fs::read_to_string(root.join("api.ts")).unwrap(),
         format!("{donor}export const result=load();\n")
+    );
+}
+
+const ROOT_PATHS: &str = r#"{"compilerOptions":{"strict":true,"module":"esnext","moduleResolution":"bundler","paths":{"@api":["./api.ts"]},"types":[],"lib":["es5"]},"include":["**/*.ts"]}"#;
+const ALTERNATE_PATHS: &str = r#"{"compilerOptions":{"strict":true,"module":"esnext","moduleResolution":"bundler","paths":{"@api":["./decoy.ts"]},"types":[],"lib":["es5"]},"include":["**/*.ts"]}"#;
+const DECOY: &str = "export function read() {return 2;}\nexport function load() {return 3;}\n";
+
+#[test]
+#[ignore = "uses pinned TSRS LSP; run just replay"]
+fn uses_the_selected_custom_config_when_a_solution_owns_its_files() {
+    check_project(
+        History {
+            api: FUNCTION,
+            donor_api: RENAMED,
+            peer: PEER,
+            donor_peer: MOVED_PEER,
+            fresh: "import {read} from './api';\nexport const value=read();\n",
+            expected: Some("import {load} from './api';\nexport const value=load();\n"),
+        },
+        "tsconfig.app.json",
+        "new consumer.ts",
+        &[
+            (
+                "tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./tsconfig.app.json"},{"path":"./tsconfig.other.json"}]}"#,
+            ),
+            ("tsconfig.app.json", ROOT_PATHS),
+            ("tsconfig.other.json", r#"{"files":["other.ts"]}"#),
+            ("other.ts", "export {};"),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "uses pinned TSRS LSP; run just replay"]
+fn skips_an_alternate_project_when_the_language_server_selects_another_config() {
+    check_project(
+        History {
+            api: FUNCTION,
+            donor_api: RENAMED,
+            peer: PEER,
+            donor_peer: MOVED_PEER,
+            fresh: "import {read as primary} from './api';\nimport {read as fallback} from '@api';\nexport const value=primary()+fallback();\n",
+            expected: None,
+        },
+        "tsconfig.custom.json",
+        "new consumer.ts",
+        &[
+            ("tsconfig.json", ROOT_PATHS),
+            ("tsconfig.custom.json", ALTERNATE_PATHS),
+            ("decoy.ts", DECOY),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "uses pinned TSRS LSP; run just replay"]
+fn preserves_an_edited_document_owned_by_a_nested_config_with_different_bindings() {
+    check_project(
+        History {
+            api: FUNCTION,
+            donor_api: RENAMED,
+            peer: PEER,
+            donor_peer: MOVED_PEER,
+            fresh: "import {read} from '@api';\nexport const value=read();\n",
+            expected: None,
+        },
+        "tsconfig.json",
+        "nested/new consumer.ts",
+        &[
+            ("tsconfig.json", ROOT_PATHS),
+            (
+                "nested/tsconfig.json",
+                r#"{"compilerOptions":{"strict":true,"module":"esnext","moduleResolution":"bundler","paths":{"@api":["../decoy.ts"]},"types":[],"lib":["es5"]},"include":["*.ts"]}"#,
+            ),
+            ("decoy.ts", DECOY),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "uses pinned TSRS LSP; run just replay"]
+fn skips_sources_shared_by_two_leaves_of_one_solution() {
+    check_project(
+        History {
+            api: FUNCTION,
+            donor_api: RENAMED,
+            peer: PEER,
+            donor_peer: MOVED_PEER,
+            fresh: "import {read} from '@api';\nexport const value=read();\n",
+            expected: None,
+        },
+        "tsconfig.app.json",
+        "new consumer.ts",
+        &[
+            (
+                "tsconfig.json",
+                r#"{"files":[],"references":[{"path":"./tsconfig.app.json"},{"path":"./tsconfig.other.json"}]}"#,
+            ),
+            ("tsconfig.app.json", ROOT_PATHS),
+            ("tsconfig.other.json", ALTERNATE_PATHS),
+            ("decoy.ts", DECOY),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "uses pinned TSRS LSP; run just replay"]
+fn preserves_a_structural_object_with_a_different_value_at_the_new_key() {
+    check(History {
+        api: "export interface Job {run:string}\n",
+        donor_api: "export interface Job {execute:string}\n",
+        peer: "export {};\n",
+        donor_peer: "export {};\n",
+        fresh: "import type {Job} from './api';\nconst actual={run:'expected',execute:'unrelated'};\nconst job:Job=actual;\nexport const value=job.run;\n",
+        expected: None,
+    });
+}
+
+#[test]
+#[ignore = "uses pinned TSRS LSP; run just replay"]
+fn preserves_value_imports_when_only_the_types_entry_has_the_new_name() {
+    check_project(
+        History {
+            api: FUNCTION,
+            donor_api: RENAMED,
+            peer: PEER,
+            donor_peer: MOVED_PEER,
+            fresh: "import {read} from '#api';\nexport const value=read();\n",
+            expected: None,
+        },
+        "tsconfig.json",
+        "new consumer.ts",
+        &[
+            ("tsconfig.json", ROOT_PATHS),
+            (
+                "package.json",
+                r##"{"type":"module","imports":{"#api":{"types":"./api.ts","default":"./legacy.mjs"}}}"##,
+            ),
+            ("legacy.mjs", "export function read() {return 7;}\n"),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "uses pinned TSRS LSP; run just replay"]
+fn retains_the_merge_diagnostic_when_the_common_ancestor_has_no_selected_project() {
+    check_history(
+        History {
+            api: FUNCTION,
+            donor_api: RENAMED,
+            peer: PEER,
+            donor_peer: MOVED_PEER,
+            fresh: "import {read} from './api';\nexport const value=read();\n",
+            expected: None,
+        },
+        "tsconfig.json",
+        "new consumer.ts",
+        &[],
+        &[("tsconfig.json", ROOT_PATHS)],
+    );
+}
+
+#[test]
+#[ignore = "uses pinned TSRS LSP; run just replay"]
+fn replays_a_rename_on_crlf_checkouts_with_lf_git_blobs() {
+    check_project(
+        History {
+            api: "// line 1\r\n// line 2\r\nexport function read() {return 7;}\r\n",
+            donor_api: "// line 1\r\n// line 2\r\nexport function load() {return 7;}\r\n",
+            peer: "export {read as value} from './api';\r\n",
+            donor_peer: "export {load as value} from './api';\r\n",
+            fresh: "// caller\r\nimport {read} from './api';\r\nexport const value=read();\r\n",
+            expected: Some(
+                "// caller\r\nimport {load} from './api';\r\nexport const value=load();\r\n",
+            ),
+        },
+        "tsconfig.json",
+        "new consumer.ts",
+        &[
+            ("tsconfig.json", ROOT_PATHS),
+            (".gitattributes", "*.ts text eol=crlf\n"),
+        ],
     );
 }

@@ -131,7 +131,10 @@ pub(super) fn scan(path: &Path, source: &str) -> Vec<ImportedCall> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{model::Diagnostic, rewrite::CallLocation};
+    use crate::{
+        model::Diagnostic,
+        rewrite::{CallLocation, locate_call},
+    };
 
     #[test]
     fn reports_only_direct_calls_bound_to_the_actual_named_import() {
@@ -174,11 +177,14 @@ run?.('optional'); run(...['spread']);
             code: 2345,
             message: String::new(),
         };
-        assert_eq!(call.location(source, &diag(7)), Some(CallLocation::Callee));
         assert_eq!(
-            call.location(source, &diag(10)),
-            Some(CallLocation::Argument(0))
+            locate_call(&calls, source, &diag(7)),
+            Some((0, CallLocation::Callee))
         );
-        assert_eq!(call.location(source, &diag(11)), None);
+        assert_eq!(
+            locate_call(&calls, source, &diag(10)),
+            Some((0, CallLocation::Argument(0)))
+        );
+        assert_eq!(locate_call(&calls, source, &diag(11)), None);
     }
 }

@@ -245,9 +245,7 @@ pub(super) fn infer(
         writing: false,
         found: false,
     };
-    for param in params {
-        defaults.visit_formal_parameter(param);
-    }
+    defaults.visit_formal_parameters(&old.params);
     let mut body = References {
         names: &[n.input, "arguments", "eval"],
         immutable: Some(n.local),
@@ -322,5 +320,15 @@ mod tests {
             let after = AFTER.replace("offset = 0", &format!("offset = {param}"));
             assert!(infer(path, &before, &after, "select").is_none());
         }
+        let rest = "...[offset = n]: number[]";
+        assert!(
+            infer(
+                path,
+                &BEFORE.replace("offset = 0", rest),
+                &AFTER.replace("offset = 0", rest),
+                "select"
+            )
+            .is_none()
+        );
     }
 }

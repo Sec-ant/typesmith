@@ -106,19 +106,11 @@ pub(super) fn verify(
     if report.external_roots {
         return unresolved("cannot verify changes to a project with roots outside the checkout");
     }
-    let (edits, migrations) = match plan(repo, &diagnostics, project, &report.roots)? {
-        Plan::Manual(reason) => {
-            let inferred =
-                if let Some(edits) = renames::infer(repo, project, executable, &diagnostics)? {
-                    Some(edits)
-                } else {
-                    adapters::infer(repo, project, executable, &diagnostics, &report.roots)?
-                };
-            match inferred {
-                Some(edits) => (edits, Default::default()),
-                None => return unresolved(reason),
-            }
-        }
+    let (edits, migrations) = match plan(repo, &diagnostics, project, &report.roots, executable)? {
+        Plan::Manual(reason) => match renames::infer(repo, project, executable, &diagnostics)? {
+            Some(edits) => (edits, Default::default()),
+            None => return unresolved(reason),
+        },
         Plan::Edits(edits, migrations) => (edits, migrations),
     };
     if checker::external_sources(executable, &repo.root, project)? {

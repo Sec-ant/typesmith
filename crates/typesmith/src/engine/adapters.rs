@@ -1,7 +1,6 @@
 //! Recover a caller adaptation from the provider's old behavior and a surviving peer call.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -9,17 +8,17 @@ use crate::{
     checker,
     git::{Repository, safe_relative},
     model::Diagnostic,
+    recovery,
     rewrite::{self, ArgumentWrapper, ImportedCall},
 };
 
 use super::{
     environment,
-    patch::{Edit, Edits, read_source},
+    patch::{Changes, Replacements, read_source},
     scratch,
 };
 
 type Import = (PathBuf, String);
-type Splices = BTreeMap<PathBuf, BTreeMap<(usize, usize), String>>;
 
 struct Source {
     text: String,
@@ -47,6 +46,7 @@ impl Source {
 struct Revision {
     files: BTreeMap<PathBuf, Source>,
     targets: BTreeMap<Import, PathBuf>,
+    extra_providers: BTreeMap<PathBuf, String>,
 }
 
 impl Revision {
@@ -61,13 +61,15 @@ impl Revision {
         let files: BTreeMap<_, _> = repo
             .sources(rev, paths)?
             .into_iter()
-            .filter(|(_, text)| exports.iter().any(|name| text.contains(name)))
+            .filter(|(_, text)| {
+                text.contains(r"\u") || exports.iter().any(|name| text.contains(name))
+            })
             .map(|(path, text)| {
                 let file = Source::new(&path, text);
                 (path, file)
             })
             .collect();
-        let queries = files
+        let mut queries = files
             .iter()
             .flat_map(|(path, file)| {
                 file.calls
@@ -76,10 +78,20 @@ impl Revision {
                     .map(|call| (path.clone(), call.module.clone()))
             })
             .collect::<BTreeSet<_>>();
+        if rev != repo.head && !queries.is_empty() {
+            recovery::stable_imports(repo, rev, project, &mut queries)?;
+        }
+        let resolve = |root: &Path| -> Result<BTreeMap<Import, PathBuf>, String> {
+            let mut targets = checker::resolutions(exe, root, project, &queries)?;
+            targets.retain(|(importer, module), target| {
+                recovery::runtime_provider(root, importer, module, target)
+            });
+            Ok(targets)
+        };
         let targets = if queries.is_empty() {
             BTreeMap::new()
         } else if rev == repo.head {
-            checker::resolutions(exe, &repo.root, project, &queries)?
+            resolve(&repo.root)?
         } else {
             let copy = scratch(&repo.root)?;
             repo.checkout_revision(rev, copy.path())?;
@@ -89,9 +101,26 @@ impl Revision {
             {
                 return Ok(None);
             }
-            checker::resolutions(exe, &historical.root, project, &queries)?
+            resolve(&historical.root)?
         };
-        Ok(Some(Self { files, targets }))
+        let missing: BTreeSet<_> = targets
+            .values()
+            .filter(|path| !files.contains_key(*path))
+            .map(PathBuf::as_path)
+            .collect();
+        let extra_providers = repo.sources(rev, &missing.into_iter().collect::<Vec<_>>())?;
+        Ok(Some(Self {
+            files,
+            targets,
+            extra_providers,
+        }))
+    }
+
+    fn source(&self, path: &Path) -> Option<&str> {
+        self.files
+            .get(path)
+            .map(|file| file.text.as_str())
+            .or_else(|| self.extra_providers.get(path).map(String::as_str))
     }
 
     fn contains(&self, path: &Path, call: &ImportedCall, text: &str) -> bool {
@@ -168,8 +197,18 @@ struct Migration<'a> {
 }
 
 impl Migration<'_> {
-    fn witnessed(&self, export: &str, wrapper: &ArgumentWrapper) -> bool {
+    fn witnessed(
+        &self,
+        root: &Path,
+        caller: &Path,
+        call: &ImportedCall,
+        wrapper: &ArgumentWrapper,
+    ) -> bool {
         self.paths.iter().any(|path| {
+            if !recovery::same_import_scope(root, caller, path, &call.module) {
+                return false;
+            }
+
             let (Some(before), Some(after)) =
                 (self.base.files.get(path), self.donor.files.get(path))
             else {
@@ -179,14 +218,16 @@ impl Migration<'_> {
                 .calls
                 .iter()
                 .filter(|old| {
-                    old.imported == export
+                    old.imported == call.imported
+                        && old.module == call.module
                         && self.base.provider(path, old) == Some(self.provider)
                         && !after.contains(old, &before.text[old.span.clone()])
                 })
                 .any(|old| {
                     after.calls.iter().any(|new| {
                         let text = &after.text[new.span.clone()];
-                        self.donor.provider(path, new) == Some(self.provider)
+                        new.module == call.module
+                            && self.donor.provider(path, new) == Some(self.provider)
                             && self.merged.provider(path, new) == Some(self.provider)
                             && equivalent_argument(before, old, after, new, wrapper)
                             && !before.contains(new, text)
@@ -201,9 +242,11 @@ pub(super) fn infer(
     repo: &Repository,
     project: &Path,
     exe: &Path,
-    diagnostics: &[Diagnostic],
+    diagnostics: &[&Diagnostic],
     roots: &BTreeSet<PathBuf>,
-) -> Result<Option<Edits>, String> {
+    base: &str,
+    parents: &[String; 2],
+) -> Result<Option<Changes>, String> {
     if diagnostics.is_empty()
         || diagnostics.iter().any(|d| {
             d.code != 2345
@@ -215,13 +258,6 @@ pub(super) fn infer(
     {
         return Ok(None);
     }
-    let Ok(parents): Result<[String; 2], _> = repo.parents()?.try_into() else {
-        return Ok(None);
-    };
-    let bases = repo.bases(&parents[0], &parents[1])?;
-    let [base] = bases.as_slice() else {
-        return Ok(None);
-    };
     let mut sources = BTreeMap::new();
     let mut failures = Vec::new();
     for diagnostic in diagnostics {
@@ -237,16 +273,12 @@ pub(super) fn infer(
             sources.insert(path.clone(), Source::new(path, text));
         }
         let src = &sources[path];
-        let mut located = src.calls.iter().enumerate().filter_map(|(i, c)| {
-            match c.location(&src.text, diagnostic) {
-                Some(rewrite::CallLocation::Argument(arg)) => Some((i, arg)),
-                _ => None,
-            }
-        });
-        let Some((index, argument)) = located.next() else {
+        let Some((index, rewrite::CallLocation::Argument(argument))) =
+            rewrite::locate_call(&src.calls, &src.text, diagnostic)
+        else {
             return Ok(None);
         };
-        if located.next().is_some() || src.calls[index].arguments[argument].primitive.is_none() {
+        if src.calls[index].arguments[argument].primitive.is_none() {
             return Ok(None);
         }
         failures.push(Failure {
@@ -284,7 +316,8 @@ pub(super) fn infer(
     let [ancestor, left, right, merged] = history.as_slice() else {
         unreachable!()
     };
-    let mut edits = Splices::new();
+    let mut edits = BTreeMap::<PathBuf, Replacements>::new();
+    let mut wrappers = BTreeMap::new();
     for failure in failures {
         let path = &failure.file;
         let source = &sources[path];
@@ -292,12 +325,12 @@ pub(super) fn infer(
         if ancestor.contains_site(path, call, source) {
             return Ok(None);
         }
-        let (consumer, donor, ci, di) = match (
+        let (consumer, donor, di) = match (
             left.contains_site(path, call, source),
             right.contains_site(path, call, source),
         ) {
-            (true, false) => (left, right, 0, 1),
-            (false, true) => (right, left, 1, 0),
+            (true, false) => (left, right, 1),
+            (false, true) => (right, left, 0),
             _ => return Ok(None),
         };
         let Some(provider) = merged.provider(path, call) else {
@@ -306,23 +339,28 @@ pub(super) fn infer(
         if consumer.provider(path, call) != Some(provider) {
             return Ok(None);
         }
-        let (Some(old), Some(new), Some(previous), Some(current)) = (
-            repo.source(base, provider)?,
-            repo.source(&parents[di], provider)?,
-            repo.source(&parents[ci], provider)?,
-            repo.source(&repo.head, provider)?,
-        ) else {
-            return Ok(None);
-        };
-        let Some(wrapper) = rewrite::argument_wrapper(provider, &old, &new, &call.imported) else {
-            return Ok(None);
+        let wrapper = match wrappers.entry((di, provider, &call.imported)) {
+            std::collections::btree_map::Entry::Occupied(found) => found.into_mut(),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let infer = |old: &Revision, new: &Revision| {
+                    rewrite::argument_wrapper(
+                        provider,
+                        old.source(provider)?,
+                        new.source(provider)?,
+                        &call.imported,
+                    )
+                };
+                let Some(wrapper) = infer(ancestor, donor) else {
+                    return Ok(None);
+                };
+                if infer(consumer, merged).as_ref() != Some(&wrapper) {
+                    return Ok(None);
+                }
+                slot.insert(wrapper)
+            }
         };
         let arg = &call.arguments[failure.argument];
-        if wrapper.position != failure.argument
-            || Some(wrapper.primitive) != arg.primitive
-            || rewrite::argument_wrapper(provider, &previous, &current, &call.imported)
-                != Some(wrapper.clone())
-        {
+        if wrapper.position != failure.argument || Some(wrapper.primitive) != arg.primitive {
             return Ok(None);
         }
         let migration = Migration {
@@ -332,7 +370,7 @@ pub(super) fn infer(
             paths: &changed[di],
             provider,
         };
-        if !migration.witnessed(&call.imported, &wrapper) {
+        if !migration.witnessed(&repo.root, path, call, wrapper) {
             return Ok(None);
         }
         let replacement = format!(
@@ -345,20 +383,13 @@ pub(super) fn infer(
             .or_default()
             .insert((arg.span.start, arg.span.end), replacement);
     }
-    let mut result = Edits::new();
-    for (path, splices) in edits {
-        let original = sources.remove(&path).expect("diagnostic source").text;
-        let mut candidate = original.clone();
-        for ((start, end), replacement) in splices.into_iter().rev() {
-            candidate.replace_range(Range { start, end }, &replacement);
-        }
-        result.insert(
-            path,
-            Edit {
-                original,
-                candidate,
-            },
-        );
-    }
-    Ok(Some(result))
+    Ok(Some(
+        edits
+            .into_iter()
+            .map(|(path, replacements)| {
+                let original = sources.remove(&path).expect("diagnostic source").text;
+                (path, (original, replacements))
+            })
+            .collect(),
+    ))
 }

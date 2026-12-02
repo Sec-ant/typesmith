@@ -15,6 +15,8 @@ pub(super) struct Edit {
 }
 
 pub(super) type Edits = BTreeMap<PathBuf, Edit>;
+pub(super) type Replacements = BTreeMap<(usize, usize), String>;
+pub(super) type Changes = BTreeMap<PathBuf, (String, Replacements)>;
 
 fn header(prefix: &str, path: &Path) -> String {
     let name = format!(
