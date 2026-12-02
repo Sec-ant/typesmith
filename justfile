@@ -42,7 +42,7 @@ package:
     out="${CARGO_TARGET_DIR:-target}"
     host=$(rustc -vV | sed -n 's/^host: //p')
     archive="$out/package/typesmith-$host.tar.gz"
-    tar -czf "$archive" -C "$out/release" typesmith -C "$PWD" LICENSE README.md
+    COPYFILE_DISABLE=1 tar -czf "$archive" -C "$out/release" typesmith -C "$PWD" LICENSE README.md docs
     scratch=$(mktemp -d)
     trap 'rm -rf "$scratch"' EXIT
     tar -xzf "$archive" -C "$scratch"
@@ -59,6 +59,7 @@ replay runs="1":
     if [ -z "${TSRS_BIN:-}" ] || [ -z "${TSC_BIN:-}" ]; then
         npm install --prefix "$tools" --registry=https://registry.npmjs.org --no-audit --no-fund --ignore-scripts tsrs@7.1.0-beta.tsrs8 typescript@5.9.3
     fi
+    TSRS_BIN="${TSRS_BIN:-$tools/node_modules/.bin/tsrs}" cargo test --locked -p es-typesmith --test repair -- --ignored
     python3 scripts/replay.py --typesmith "${CARGO_TARGET_DIR:-target}/release/typesmith" --checker "${TSRS_BIN:-$tools/node_modules/.bin/tsrs}" --tsc "${TSC_BIN:-$tools/node_modules/.bin/tsc}" --runs "$1"
 
 # Repeat the same end-to-end workload five times.

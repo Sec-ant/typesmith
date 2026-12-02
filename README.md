@@ -6,7 +6,7 @@ TypeSmith repairs stale TypeScript imports after a text-clean Git merge. One bra
 
 ## Run it
 
-Install the Rust CLI from this checkout with `just install` (Rust 1.89 or later). Check out the merge commit with both parents and their merge base available. Install the project's usual dependencies and make the TSRS executable available on PATH. The replay suite uses TSRS `7.1.0-beta.tsrs8`.
+Install the Rust CLI from this checkout with `just install` (Rust 1.89 or later). Check out the merge commit with both parents and their merge base available. Install the project's usual dependencies and make the TSRS executable available on PATH. The replay suite uses TSRS `7.1.0-beta.tsrs8`. To install that checker on PATH, run `npm install --global tsrs@7.1.0-beta.tsrs8`. [TSRS upstream](https://github.com/oxc-project/tsrs)
 
 ```sh
 typesmith repair --project packages/editor/tsconfig.json --diff
@@ -14,7 +14,7 @@ typesmith repair --project packages/editor/tsconfig.json --write
 typesmith repair --project packages/editor/tsconfig.json --check --json
 ```
 
-The default project is `tsconfig.json` in the current directory. Pick a leaf project with source files. An explicit checker path works with a project-local installation, for example `--checker ./node_modules/.bin/tsrs`. The optional positional Git ref defaults to `HEAD` and must resolve to the checked-out commit. This keeps the checker on the project's actual configuration and installed dependencies.
+The default project is `tsconfig.json` in the current directory. Pick the package tsconfig that selects the affected source files. A solution-only config has no roots to check. If the package has project references, prepare their declarations as you would for a normal single-project check. An explicit checker path works with a project-local installation, for example `--checker ./node_modules/.bin/tsrs`. The optional positional Git ref defaults to `HEAD` and must resolve to the checked-out commit. This keeps the checker on the project's actual configuration and installed dependencies.
 
 | Mode | Output | Exit |
 | --- | --- | --- |
