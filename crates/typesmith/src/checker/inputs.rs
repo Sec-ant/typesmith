@@ -33,7 +33,12 @@ pub(super) fn external(executable: &Path, root: &Path, project: &Path) -> Result
     let mut saw_input = false;
     let mut saw_reason = false;
     for line in trace.lines() {
-        if let Some(reason) = line.strip_prefix("   ") {
+        let entry = root.join(line);
+        // Classic tsc uses two spaces, TSRS three. File names can start with either.
+        if let Some(indented) = line.strip_prefix("  ")
+            && !entry.is_file()
+        {
+            let reason = indented.strip_prefix(' ').unwrap_or(indented);
             if reason.starts_with("File is CommonJS module because ")
                 || reason.starts_with("File is ECMAScript module because ")
             {
@@ -52,8 +57,7 @@ pub(super) fn external(executable: &Path, root: &Path, project: &Path) -> Result
             if external && !saw_reason {
                 return Ok(true);
             }
-            let path = root
-                .join(line)
+            let path = entry
                 .canonicalize()
                 .map_err(|e| format!("resolve TSRS input {line}: {e}"))?;
             if !path.is_file() {
@@ -110,9 +114,11 @@ mod tests {
         let executable =
             PathBuf::from(std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into()));
         let entry = root.join("entry.ts");
+        let padded = root.join("   padded.ts");
+        fs::write(&padded, "export type P = string;").unwrap();
         fs::write(
             &entry,
-            "/// <reference lib=\"dom\" />\nexport type {T} from 'prepared';",
+            "/// <reference lib=\"dom\" />\nexport type {T} from 'prepared'; export type {P} from './   padded';",
         )
         .unwrap();
         assert!(!external(&executable, &root, config).unwrap());
@@ -124,6 +130,10 @@ mod tests {
         #[cfg(unix)]
         {
             fs::write(tmp.path().join("external.d.ts"), "export type T = string;").unwrap();
+            fs::remove_file(&padded).unwrap();
+            std::os::unix::fs::symlink(tmp.path().join("external.d.ts"), padded).unwrap();
+            fs::write(&entry, "export type {T} from './   padded';").unwrap();
+            assert!(external(&executable, &root, config).unwrap());
             fs::remove_file(dependency.join("index.d.ts")).unwrap();
             std::os::unix::fs::symlink(
                 tmp.path().join("external.d.ts"),
