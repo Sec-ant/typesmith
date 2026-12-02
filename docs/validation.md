@@ -20,7 +20,7 @@ Each type diagnostic includes the compiler code and full message. File diagnosti
 
 ## What the check costs
 
-Typesmith starts TSRS twice. The first process expands the actual project configuration, including inherited options and file globs. This catches solution configs with zero roots and rejects compiler trace and CPU profile outputs. The second process type-checks the project with emit disabled and uses a fresh temporary build-info path. This preserves existing declaration files and incremental state, including when the project sets `composite` or supplies its own `tsBuildInfoFile`.
+Healthy projects and ordinary source errors take two TSRS processes. The first expands the actual project configuration, including inherited options and file globs. This catches solution configs with zero roots and rejects compiler trace and CPU profile outputs. The second type-checks the project with emit disabled and a fresh temporary build-info path, preserving existing declaration files and incremental state. If TSRS reports an error without a source location, a program listing checks whether the configuration itself failed. An invalid inherited `jsxFactory` (TS5067) exits 2. A missing global type in a `noLib` project (TS2318) exits 1.
 
 The table reports median wall time in milliseconds. Each measurement includes process startup. The benchmark warms each tool once, rotates their order and measures nine fresh processes per tool. All three must agree on success or the expected diagnostic codes for every run. The filesystem cache is warm. Direct compiler runs also disable emit and receive a fresh build-info path. The CLI uses the same TSRS executable measured in the adjacent column.
 
