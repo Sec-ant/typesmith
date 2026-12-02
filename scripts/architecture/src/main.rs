@@ -1,4 +1,5 @@
 //! Verify the Typesmith product layers and report the edges used by the code.
+mod documentation;
 mod references;
 
 use std::{
@@ -43,7 +44,8 @@ fn source_files(
     }
     for entry in entries {
         let path = entry.path();
-        if entry.file_type()?.is_dir() {
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
             if !path.join("mod.rs").is_file() {
                 return Err(std::io::Error::other(format!(
                     "module directory {} must use mod.rs",
@@ -51,8 +53,32 @@ fn source_files(
                 )));
             }
             source_files(&path, files, metrics)?;
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
+        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
             files.push(path);
+        }
+    }
+    Ok(())
+}
+
+// Ignore unused filesystem aliases, but never certify a module whose contents
+// were skipped by the source inventory.
+fn declared_links(items: &[syn::Item], directory: &Path) -> Result<(), Box<dyn Error>> {
+    for item in items {
+        let syn::Item::Mod(module) = item else {
+            continue;
+        };
+        let child = directory.join(module.ident.to_string());
+        if let Some((_, items)) = &module.content {
+            declared_links(items, &child)?;
+        } else if let Some(link) = [child.with_extension("rs"), child.join("mod.rs"), child]
+            .into_iter()
+            .find(|path| path.is_symlink())
+        {
+            return Err(format!(
+                "cannot verify module declared through symlink {}",
+                link.display()
+            )
+            .into());
         }
     }
     Ok(())
@@ -73,17 +99,36 @@ fn module_path(relative: &Path) -> Vec<String> {
 fn check() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates");
     let core = root.join("typesmith/src");
+    let docs = root.join("../docs");
     let facade = syn::parse_file(&fs::read_to_string(core.join("lib.rs"))?)?;
     let exports = references::facade(&facade)?;
     let mut metrics = Metrics::default();
     let mut edges = BTreeSet::new();
+    let mut layers = BTreeSet::new();
     let mut errors = Vec::new();
     for (src, cli) in [(core, false), (root.join("typesmith-cli/src"), true)] {
         let mut files = Vec::new();
         source_files(&src, &mut files, &mut metrics)?;
+        // A nested module can refer to aliases in its parent's source file.
+        files.sort_by_key(|path| {
+            let relative = path
+                .strip_prefix(&src)
+                .expect("path beneath source directory");
+            if matches!(relative.to_str(), Some("lib.rs" | "main.rs")) {
+                0
+            } else {
+                module_path(relative).len()
+            }
+        });
+        let mut scopes = BTreeMap::<Vec<String>, references::Names>::new();
         for path in files {
             let relative = path.strip_prefix(&src)?;
-            let module = module_path(relative);
+            let is_root = matches!(relative.to_str(), Some("lib.rs" | "main.rs"));
+            let module = if is_root {
+                Vec::new()
+            } else {
+                module_path(relative)
+            };
             let source = fs::read_to_string(&path)?;
             let name = path.file_name().unwrap().to_string_lossy();
             metrics.files += 1;
@@ -91,10 +136,28 @@ fn check() -> Result<(), Box<dyn Error>> {
             if !matches!(name.as_ref(), "mod.rs" | "lib.rs" | "main.rs") {
                 *metrics.names.entry(name.into_owned()).or_default() += 1;
             }
-            if !cli && relative == Path::new("lib.rs") {
+            let file = syn::parse_file(&source)?;
+            let directory: PathBuf = std::iter::once(src.as_path())
+                .chain(module.iter().map(Path::new))
+                .collect();
+            declared_links(&file.items, &directory)?;
+            let parents = (0..module.len())
+                .map(|n| {
+                    scopes
+                        .get(&module[..n])
+                        .cloned()
+                        .ok_or_else(|| format!("missing parent scope for {}", path.display()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            scopes.insert(
+                module.clone(),
+                references::module_aliases(&file, cli, &parents),
+            );
+            if !cli && is_root {
                 continue;
             }
             let layer = if cli { "cli" } else { &module[0] };
+            layers.insert(layer.to_string());
             let Some(from_rank) = rank(layer) else {
                 errors.push(format!(
                     "unregistered layer {layer} in {}",
@@ -102,8 +165,7 @@ fn check() -> Result<(), Box<dyn Error>> {
                 ));
                 continue;
             };
-            let file = syn::parse_file(&source)?;
-            for target in references::references(&file, module.clone(), &exports, cli) {
+            for target in references::references(&file, module.clone(), &exports, cli, parents) {
                 if target == layer {
                     continue;
                 }
@@ -113,6 +175,14 @@ fn check() -> Result<(), Box<dyn Error>> {
                 edges.insert((layer.to_string(), target));
             }
         }
+    }
+    if let Err(error) = documentation::verify(
+        &fs::read_to_string(docs.join("design.md"))?,
+        &fs::read_to_string(docs.join("diagrams/typesmith-architecture.svg"))?,
+        &layers,
+        &edges,
+    ) {
+        errors.push(error);
     }
     for (from, to) in &edges {
         println!("{from} -> {to}");

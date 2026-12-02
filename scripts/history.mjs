@@ -103,8 +103,14 @@ const summary = { tip, typescript: ts.version, window: rows.length, eligible: pa
   importFiles: 0, checkedImports: 0, candidates: [] };
 const scratch = mkdtempSync(path.join(tmpdir(), 'typesmith-merge-tree-'));
 mkdirSync(path.join(scratch, 'objects'));
+// Git's alternate object directory list accepts C-quoted entries. Quote even
+// ordinary directories so a path delimiter within the checkout stays literal.
+function alternateEntry(directory) {
+  return '"' + directory.replace(/[\x00-\x1f\x7f"\\]/g, char =>
+    char === '"' || char === '\\' ? '\\' + char : '\\' + char.charCodeAt(0).toString(8).padStart(3, '0')) + '"';
+}
 const mergeEnv = { ...process.env, GIT_OBJECT_DIRECTORY: path.join(scratch, 'objects'),
-  GIT_ALTERNATE_OBJECT_DIRECTORIES: git('rev-parse', '--path-format=absolute', '--git-path', 'objects').trim() };
+  GIT_ALTERNATE_OBJECT_DIRECTORIES: alternateEntry(git('rev-parse', '--path-format=absolute', '--git-path', 'objects').replace(/\n$/, '')) };
 try {
   for (let i = 0; i < count; i++) {
     const [merge, left, right] = pairs[Math.floor(i * pairs.length / count)];
@@ -150,6 +156,10 @@ try {
       }
       if (hits.length) {
         const tree = run(['merge-tree', '--write-tree', left, right], { ...mergeEnv, GIT_ATTR_SOURCE: left });
+        if (tree.error) throw tree.error;
+        if (tree.status !== 0 && tree.status !== 1) {
+          throw Error(tree.stderr || `git merge-tree failed with status ${tree.status}, signal ${tree.signal}`);
+        }
         const exactCleanTree = tree.status === 0 && tree.stdout.split('\n')[0] === git('rev-parse', merge + '^{tree}').trim();
         summary.candidates.push({ merge, left, right, base, exactCleanTree, hits });
       }

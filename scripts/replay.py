@@ -151,7 +151,7 @@ def check_changed_config(root, repair):
 
 
 def replay(root, name, case, args):
-    history(root, case, set((args.checker, args.tsc)))
+    history(root, case, (args.checker, args.tsc))
     repair = [args.typesmith, "repair", "--project", "tsconfig.json", "--checker", args.checker]
     if name == "package migration":
         check_changed_config(root, repair)
@@ -176,12 +176,14 @@ def replay(root, name, case, args):
         raise RuntimeError(f"--check should report {expected_status} and preserve the checkout")
     command(root, *repair, "--write", expected=0 if case.fix else 1)
     changes = set(git(root, "diff", "--name-only").splitlines())
+    if git(root, "diff", "--cached", "--name-only"):
+        raise RuntimeError("repair --write changed the index")
     if changes != set(case.fix) or git(root, "ls-files", "--others", "--exclude-standard"):
         raise RuntimeError(f"Unexpected changed paths: {changes}")
     for path, expected in case.fix.items():
         if (root / path).read_bytes() != expected.encode():
             raise RuntimeError(f"Unexpected patch for {path}")
-    for compiler in set((args.checker, args.tsc)):
+    for compiler in (args.checker, args.tsc):
         check(root, compiler, [] if case.fix else [case.code])
     return statistics.median(check_times), statistics.median(preview_times)
 
@@ -193,6 +195,11 @@ def executable(value):
     return str(Path(path).absolute())
 
 
+def independent_compilers(parser, args):
+    if Path(args.checker).samefile(args.tsc):
+        parser.error("--checker and --tsc must identify two different executables")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--typesmith", required=True, type=executable)
@@ -200,6 +207,7 @@ def main():
     parser.add_argument("--tsc", required=True, type=executable)
     parser.add_argument("--runs", type=int, default=1, help="number of preview timings per case")
     args = parser.parse_args()
+    independent_compilers(parser, args)
     if args.runs < 1:
         parser.error("--runs must be positive")
     for name, case in migrations():

@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from replay import command, commit, executable, git, write
+from replay import command, commit, executable, git, independent_compilers, write
 
 
 def config(**options):
@@ -369,6 +369,7 @@ def main():
     parser.add_argument("--checker", required=True, type=executable)
     parser.add_argument("--tsc", required=True, type=executable)
     args = parser.parse_args()
+    independent_compilers(parser, args)
     counts = Counter()
     cases = [*contracts(), *duplicate_properties(), *configurations()]
     for case in cases:

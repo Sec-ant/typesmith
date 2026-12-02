@@ -1,71 +1,59 @@
-# Repair after a clean merge
+# TypeScript merge diagnosis and repair
 
-A developer checks out the merge candidate that CI will test. With the dependencies installed, they can preview a local patch, apply it, or use the same decision as a CI gate. The first rule addresses an API migration with evidence in Git history.
+A developer can check a prospective merge before updating a branch, or repair the commit already checked out by CI. Both paths need the selected project, the compiler options actually in effect and its installed declarations. The same checker also serves a developer running a standalone validation.
 
-## Diagnosis and scope
+## Diagnosis
 
-| Severity | Observation | Consequence for repair |
+| Severity | Evidence | Design consequence |
 | --- | --- | --- |
-| High | Two individually healthy parents can merge without text conflicts while leaving a new consumer pointing to a missing module. Public replay checks both parents, the resulting merge and the replacement with two compilers. | Diagnose the checked-out result. Read the other consumers changed on the migration branch to recover a destination. |
-| High | Two branches can add the same object key with different values. Removing either definition can make the compiler green and change behavior. | Report TS1117 with its original location. The developer selects the intended behavior. |
-| High | Two consumers can demonstrate different destinations for the same imported names. Both choices may type-check. | Require one destination and verify the entire proposed edit set before offering a patch. |
-| Medium | Repository roots can contain solution configs with zero root files. A successful single-project invocation can skip the project the developer meant to check. | Expand the selected tsconfig with TSRS and require root files. Existing referenced projects supply their built declarations. |
-| Medium | A temporary checkout can see a different set of generated files, symlinks and installed workspace packages. | Mirror the working tree and reproduce the original diagnostic set before checking the edited copy. |
+| High | Two historical clean merges moved a named import on one side while the other side added a caller. Their focused projects reproduced TS2307 and the later human edit cleared it. [Incident replays](experiments.md) | Use the common ancestor and both parents to attribute the stale import and identify an observed migration. |
+| High | Two identically typed providers can return different values. The ESM/CommonJS and inherited-alias controls point to different implementations at runtime. [Module resolution controls](coverage.md) | Require one migration in a compatible resolution context. Check its survival in the merged source and verify all edits together. |
+| High | An actual merge introduced three duplicate empty-object defaults. Keeping the last insertion instead of the first changes the order observed by `Object.keys`. A different-value control requires a product decision. [Historical object replay](corpus.md) · [Runtime controls](coverage.md) | Remove later equivalent, inert definitions only from supported ordinary objects. Retain the first key, its value and its position. |
+| High | Four historical compiler and services merges had clean parent builds and type errors in the exact Git merge tree. Their fixes restored omitted behavior, adapted calls or chose application-specific values. [Original projects and fixes](public-history.md) | Return diagnostics for API and behavioral changes that the available rules cannot resolve. A green type check alone cannot select the intended fix. |
+| Medium | An empty solution project can appear green. A mirror can select different files, omit generated inputs or resolve a workspace link into the caller. [Configuration and dependency cases](coverage.md) | Require a checkable project and reproduce its root set and diagnostics in the repair mirror. Reject repairs against external roots and detect untracked source inputs consumed by the project. |
 
-## Evidence for a single edit
+## How a proposed repair is verified
 
-Suppose a package already contains `import { read } from '@demo/old'`. One branch changes that existing import to `@demo/new`. Independently, the other branch adds a consumer using `@demo/old`. The common ancestor and the migrating parent lack the new consumer's stale declaration. Exactly one parent contains it.
+1. **Select the input.** `validate` checks the given project without Git. `repair` checks the selected revision in its installed worktree. `merge` resolves both revisions, uses Git to form a candidate in a disposable local clone and reports textual conflicts before invoking TSRS. It checks compatibility before reusing installed dependencies and reports a candidate with Git submodules as incompatible.
+2. **Identify the error.** The checker expands the real configuration, requires root sources and captures diagnostics without normal compiler output files. Oxc parses the TypeScript source. Diagnostic positions in UTF-16 map to byte ranges in the original text, including a leading BOM and ECMAScript line endings.
+3. **Produce one edit set.** A repair requires two parents and a unique merge base. For a named import, exactly one parent introduced the stale declaration. The other must show a matching migration of explicit named bindings in a peer selected among the configured project roots. A relative import requires a peer in the same directory. Package imports require compatible package, tsconfig, module mode and dependency contexts. Config or package changes that invalidate the donor’s resolution policy prevent the edit. Typesmith checks TSRS’s resolution trace in the patched project and a separate checkout of the migrating parent. The imports must resolve to the same repository-relative physical source or declaration path. A declaration file can still describe more than one runtime implementation.
+4. **Check duplicates locally.** For TS1117 each parent’s file must contain the key without a duplicate by that name. Every merged occurrence must use the same source text for a supported inert expression, such as a literal or empty object. The edit keeps the first definition. Computed keys, spreads, getters, methods, `__proto__`, differing values and calls prevent this rewrite.
+5. **Verify and publish.** A worktree repair reproduces the roots and original diagnostics in a mirror before checking all edits. A prospective merge checks its already isolated Git candidate. Remaining diagnostics reject the whole edit set. A worktree write rechecks the revision and tracked inputs, stages replacements with the original permissions and rolls back earlier replacements on ordinary publication failures. A tree export stores a verified Git object. Pause other editors or fixers that write these targets during `--write`. A process outside Typesmith can change a file between its final check and rename. Failed rollback reports the path of the retained original backup. Process termination between individual renames can leave a partial write.
 
-1. Locate the TS2307 module literal or the TS2305 imported binding using TSRS's one-based UTF-16 location and the TypeScript syntax tree. Capture only explicit, static named imports from an ordinary source file. Quote style, alias spelling and local code stay intact.
-2. In the migration parent, find an existing peer file that lost the old import and gained the new one. Across those two declarations, the imported names, local bindings and type/value kinds must match. The peer must supply every name in the broken import. The merged tree must retain this migration.
-3. For package imports, the consumer and peer must share the nearest package.json, nearest tsconfig.json and sequence of ancestor node_modules directories. A relative specifier on either side requires a peer in the same directory. Reject multiple destinations, a missing merge base, an edited target, or any diagnostic the rule cannot attribute.
-4. Type-check the working tree. For a repairable case, mirror it into a temporary directory with generated inputs and dependency links, reproduce the baseline errors, then check the combined edit set. A healthy candidate produces a unified patch. The write path checks the revision and edited files again and asks Git to apply the patch without staging.
-5. Treat unresolved cases and operational failures separately. The original diagnostics let a developer find the error on disk. CI can distinguish a required change (1) from an incomplete check (2).
-
-Clean projects take a single project check. Unsupported diagnostics return before history search or snapshot creation. For repairable cases, the cost includes three checks, Git object reads and a traversal of the installed working tree. The replay records wall time for the whole command.
-
-Two green programs can have different runtime behavior. The rule uses migration evidence to select imports; the final type check covers the selected project's roots under its installed configuration. It does not rebuild all project references or certify downstream/runtime behavior. Files outside the repository and concurrently changing dependencies can also affect a check. Use a stable candidate checkout and run its ordinary project tests.
+The checker validates the selected project. Referenced projects can supply existing declaration files, and a modern checker may reject legacy compiler options. Reproducing an old regression can require its original compiler. Standalone validation, prospective tree verification and the application’s runtime tests each answer a different question.
 
 ## Functional requirements and design parameters
 
+The functional requirements (FRs) describe observable responsibilities. The design parameters (DPs) give each responsibility one owner.
+
 | ID | Functional requirement | Design parameter |
 | --- | --- | --- |
-| 1 | Represent compiler errors for all consumers | `model` defines the diagnostic with its file, code and source location |
-| 2 | Read the checked-out revision, parentage and file contents | `git` reads Git objects and applies patches to the worktree |
-| 3 | Observe a project's actual type errors without generated output | `checker` invokes TSRS and decodes its diagnostics |
-| 4 | Identify editable TypeScript literals at compiler locations | `rewrite` parses named imports and maps UTF-16 positions to UTF-8 spans |
-| 5 | Recover a unique destination from the two histories | `recovery` compares the base, both parents and merged peer imports |
-| 6 | Offer only a complete, verified edit set | `ops` composes checks, isolated preview and conditional application |
-| 7 | Expose repair to developers and CI | `typesmith-cli` maps options and outcomes to text, JSON and exit status |
+| 1 | Report diagnostics and complete repair outcomes | `model.rs` defines shared diagnostic and repair result types. |
+| 2 | Read history and build or export exact Git trees | `git/` owns repository access, candidate construction and object transfer. |
+| 3 | Observe a configured project’s roots and type errors | `checker/` drives TSRS and interprets its configuration and diagnostic output. |
+| 4 | Identify supported source edits at compiler locations | `rewrite/` maps coordinates to syntax and locates named imports or redundant properties. |
+| 5 | Attribute a module migration to a branch | `recovery/` compares history and resolution policy to select a unique destination. |
+| 6 | Verify all proposed edits and publish a checked result | `engine/` plans repairs, mirrors inputs, renders patches and applies verified bytes. |
+| 7 | Offer standalone validation, post-merge repair and prospective merge | `ops/` supplies the three public workflows and selects their input and output targets. |
+| 8 | Expose the workflows to developers and CI | `typesmith-cli` parses commands, formats outcomes and sets exit statuses. |
 
-A row depends on the design parameters marked in that row. Diagonal cells identify the owner. Crosses below the diagonal are direct implementation dependencies.
+Each diagonal cell marks the owning DP. An × marks a direct Rust dependency on another owner. Empty cells above the diagonal mean each implementation can call only a lower layer. Git, checking and rewriting are independent peers.
 
-| FR / DP | 1 model | 2 git | 3 checker | 4 rewrite | 5 recovery | 6 ops | 7 cli |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 Diagnostics | ● | | | | | | |
-| 2 Git access | | ● | | | | | |
-| 3 Type checking | × | | ● | | | | |
-| 4 Source spans | × | | | ● | | | |
-| 5 History attribution | | × | | × | ● | | |
-| 6 Verified repair | × | × | × | × | × | ● | |
-| 7 Command | | | | | | × | ● |
+| FR / DP | 1 model | 2 git | 3 checker | 4 rewrite | 5 recovery | 6 engine | 7 ops | 8 CLI |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 Outcomes | ● | | | | | | | |
+| 2 Git trees | | ● | | | | | | |
+| 3 Project checking | × | | ● | | | | | |
+| 4 Source edits | × | | | ● | | | | |
+| 5 Migration evidence | | × | | × | ● | | | |
+| 6 Verified repair | × | × | × | × | × | ● | | |
+| 7 Workflows | × | × | × | | | × | ● | |
+| 8 CLI | × | | | | | | × | ● |
 
-![Actual Rust dependencies. Arrows point from a caller to a lower layer.](diagrams/typesmith-architecture.svg)
+![Rust module dependency graph. Each arrow points from the caller to the layer it uses.](diagrams/typesmith-architecture.svg)
 
-The scanner reports ten cross-layer edges and zero violations. Its regression test exercises nested imports, renamed root exports and macro paths.
+The library modules above live in `crates/typesmith/src`. Its `lib.rs` declares modules and re-exports the public API. The CLI in `crates/typesmith-cli/src` uses that facade. Workflow consumers call `validate`, `repair` or `merge` and receive typed outcomes. The shared engine lives below the workflow facade.
 
-The implementation lives in `crates/typesmith/src/`; `ops/mod.rs` owns the public workflow and its preview helpers are private to that directory. `lib.rs` declares modules and re-exports the public contract. The binary lives in `crates/typesmith-cli/src/main.rs`.
+`just architecture` parses all product Rust sources with `syn`, expands grouped imports, tracks scoped aliases, scans paths inside macro arguments and resolves facade re-exports to defining layers. It compares the matrix and SVG edges to the source graph, checks each diagonal owner and rejects entries above the diagonal. The current graph has 15 cross-layer edges and zero violations. The verifier also reports repeated source filenames, single-file module directories and files above 500 lines. Its parsed-source tests exercise chained aliases, nested `super` paths in macros, grouped `self` re-exports and block and module shadowing.
 
-`just architecture` parses the product's Rust sources with syn, resolves nested imports and root re-exports to defining layers, and checks that every cross-layer edge descends. The Git, checker and syntax layers have equal rank and may not depend on one another. The verifier also reports file sizes, repeated filenames and single-file module directories. The public replay and CLI tests exercise the contract independently of this structural check.
-
-## Correspondence with Locksmith
-
-| Locksmith | TypeSmith |
-| --- | --- |
-| `repair [REF]` recovers the already-merged lockfile using Git evidence | `repair [REF]` checks the selected project in the checked-out revision and recovers import migrations |
-| Healthy input stays byte-for-byte intact | A green project returns immediately; preview and checks leave source bytes untouched |
-| `--diff`, `--check`, `--write`; unresolved evidence blocks output | Same modes and exit classes; the default output is a patch because a repair can span files |
-| Library workflow, separate Rust CLI, Just recipes and package checks | Core Rust API, separate CLI, Just recipes, crate and native binary verification |
-| pnpm merge driver, registry resolution, convergence and Node bindings | The prototype ships the Rust library and the repair CLI. The Git merge driver operates on single-file conflicts; TypeScript checking needs the assembled project and its dependencies. |
-
-See [public and historical replay measurements](experiments.md) for coverage and limits.
+Locksmith’s repair, merge, validation and packaging choices provide the family conventions. A lockfile resolver can reconstruct one pinned dependency artifact. A TypeScript interface can describe many different runtime values. The correspondence report records which safeguards transfer to source code and which capabilities belong to the lockfile format. [Locksmith correspondence](locksmith-parity.md)

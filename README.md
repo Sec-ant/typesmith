@@ -1,41 +1,52 @@
-# TypeSmith
+# Typesmith
 
-TypeSmith repairs stale TypeScript imports after a text-clean Git merge. One branch moves an API and updates its consumers. A second branch adds a consumer at the old path. Git combines both changes successfully, then the merged project fails type checking.
-
-`typesmith repair` reads the merge parents for evidence of the intended module, edits only the import string, and runs TSRS on the candidate. When the history leaves a choice or the project still has errors, the command returns the original diagnostics for a developer to resolve.
+Typesmith finds TypeScript errors that survive a text-clean Git merge. For example, one branch moves `read` to a different module and updates its callers. Another branch adds a caller at the old path. Both parents compile. Git merges them cleanly, and the new caller reports TS2307. Typesmith can recover the module path from the migration and check the proposed edit with TSRS.
 
 ## Run it
 
-Install the Rust CLI from this checkout with `just install` (Rust 1.89 or later). Check out the merge commit with both parents and their merge base available. Install the project's usual dependencies and make the TSRS executable available on PATH. The replay suite uses TSRS `7.1.0-beta.tsrs8`. To install that checker on PATH, run `npm install --global tsrs@7.1.0-beta.tsrs8`. [TSRS upstream](https://github.com/oxc-project/tsrs)
+Install the Rust CLI from the checkout with `just install` (Rust 1.89+). The Git workflows require Git 2.45+ and local access to the relevant commits and blobs. Install your project's dependencies and build any declarations required by project references. Put TSRS on PATH or pass `--checker ./node_modules/.bin/tsrs`. The replay suite uses `tsrs@7.1.0-beta.tsrs8`, available through npm. [TSRS upstream](https://github.com/oxc-project/tsrs)
 
 ```sh
+# Check a project in the current directory, including outside a Git repository.
+typesmith validate --project packages/editor/tsconfig.json
+
+# Check a proposed merge between HEAD and feature/api without checking it out.
+typesmith merge feature/api --project packages/editor/tsconfig.json
+
+# On the checked-out merge commit, preview or apply its verified repairs.
 typesmith repair --project packages/editor/tsconfig.json --diff
 typesmith repair --project packages/editor/tsconfig.json --write
-typesmith repair --project packages/editor/tsconfig.json --check --json
 ```
 
-The default project is `tsconfig.json` in the current directory. Pick the package tsconfig that selects the affected source files. A solution-only config has no roots to check. If the package has project references, prepare their declarations as you would for a normal single-project check. An explicit checker path works with a project-local installation, for example `--checker ./node_modules/.bin/tsrs`. The optional positional Git ref defaults to `HEAD` and must resolve to the checked-out commit. This keeps the checker on the project's actual configuration and installed dependencies.
+All commands default to the current directory’s `tsconfig.json`. Select a project whose root files include the affected package. A solution config that only lists references selects no files for a single-project check. Specify `--ours REF` to change the first parent for `merge`. The optional positional ref for `repair` defaults to `HEAD` and must resolve to the checked-out commit.
 
-| Mode | Output | Exit |
-| --- | --- | --- |
-| Default or `--diff` | Unified patch on stdout. A healthy project produces empty output. | 0 for healthy or verified |
-| `--check` | Silent in text mode when a verified patch is available or the project is healthy | 1 for a needed patch, 0 for healthy |
-| `--write` | Apply the verified patch to working-tree files, leaving the index alone | 0 on success |
-| Any mode with unresolved types | Original diagnostics on stderr, or a structured outcome with `--json` | 1 |
-| Checker, configuration, Git or filesystem failure | Error on stderr | 2 |
+| Command or mode | Result |
+| --- | --- |
+| `validate` | Exit 0 for a valid project, 1 for compiler diagnostics. |
+| `repair` or `merge`, default or `--diff` | Print a verified unified diff and exit 0. A clean project prints nothing. An unresolved result exits 1. A merge diff is relative to Git’s candidate tree. |
+| `repair --check` or `merge --check` | Exit 0 when the selected project is clean. A required edit, unresolved types, a Git conflict or incompatible installation inputs exit 1. |
+| `repair --write` | Apply all verified edits to working-tree files and keep the index intact. |
+| `merge --write-tree` | Store the verified full tree in the repository’s Git object database and print its ID. The caller’s HEAD, index and worktree stay intact. |
 
-`--json` returns the workflow outcome (`clean`, `repaired` or `unresolved`). A repaired outcome includes the unified diff and touched paths. Operational errors have status `error` on stderr.
+Use `repair --write` when you have exclusive edit access to the target files. Typesmith coordinates its own writers. An editor or formatter that saves a file between the final comparison and the atomic rename can lose that save. Use `--diff` when other programs may be writing. If a later file fails and Typesmith detects a change during rollback, it leaves the changed file in place and reports the path to the original backup.
 
-## Which repairs qualify?
+Use `--json` for a structured outcome on stdout. A rejected candidate can include its new diagnostics alongside the original ones. A failure to execute a check, read a configuration, or access the required Git objects exits 2 and writes an error to stderr. A prospective merge reuses a compatible installed dependency tree. A candidate containing a Git submodule returns `incompatible`. Initialize submodules on the merged checkout and run `repair` there. If the installation inputs change, prepare that checkout with its own dependencies.
 
-TypeSmith supports static named imports reported by TS2307 (missing module) or TS2305 (missing export). It checks the common ancestor, both parents, and the merged source. A peer consumer must demonstrate a matching move, and all matching evidence must lead to one destination. The replacement preserves aliases, formatting and surrounding code. The project must type-check with all proposed edits applied together.
+## Which errors can it repair?
 
-Conflicting property values (TS1117), API signature changes, missing declarations and ambiguous destinations require human decisions. A diagnostic in an unrelated file also blocks a partial write. TypeScript checks the selected project's types. Runtime behavior and downstream consumers outside that project still need their own tests.
+| Diagnostic | Evidence required for an edit |
+| --- | --- |
+| TS2307, missing module, or TS2305, missing named export | One parent introduces the stale named import. A peer in the other parent demonstrates one surviving destination under compatible resolution settings. TSRS must resolve the proposed import to the same source or declaration path as the historical peer. The edit changes only the module string. |
+| TS1117, duplicate object-literal key | Both parents contain the key without duplicating it. All merged occurrences use the same supported inert value. Removing later definitions must preserve the first insertion position and value. Spreads, computed members, accessors and effectful expressions require a developer’s decision. |
+
+Typesmith checks the selected project after applying the full edit set in isolation. An ambiguous new import, conflicting property values, a missing required argument or other unsupported diagnostics leave the project unresolved. Typesmith’s evidence covers the configured project and the proposed source edits. Run the project’s runtime tests and any downstream checks required by the change.
 
 ## Development
 
-`just` lists the recipes. `just check` runs the Rust, architecture and packaging checks. `just replay` rebuilds actual two-parent Git histories and compares TSRS with the official TypeScript compiler. `just bench` repeats the public replay. Replay installs the pinned compilers in a temporary directory when `TSRS_BIN` and `TSC_BIN` are absent.
+The workspace pairs a Rust library with a native CLI, following Locksmith. Cargo’s library package is `es-typesmith`. The Rust crate and executable are named `typesmith`.
 
-The workspace follows Locksmith's library and CLI layout. Cargo's package name is `es-typesmith` because `typesmith` already belongs to a different crate. The Rust library and the executable are both named `typesmith`.
+- `just check` runs formatting, Clippy, rustdoc, unit and integration tests, doctests, layer verification and packaging.
+- `just replay` checks Git histories with TSRS and official TypeScript. `just bench` repeats the replay five times.
+- `just coverage` exercises 26 synthetic semantic merges, including module resolution, declaration changes and object literals. The compiler suites install pinned compilers in a temporary directory unless `TSRS_BIN` and `TSC_BIN` are supplied.
 
-Read the [design and layer contracts](docs/design.md) and the [replay results](docs/experiments.md).
+The design records the functional requirements, module dependencies and checks before a write. The evidence reports distinguish complete historical builds, focused reproductions and synthetic controls. [Architecture](docs/design.md) · [Public historical builds](docs/public-history.md) · [Repository sampling](docs/corpus.md) · [Coverage](docs/coverage.md) · [Repair experiments](docs/experiments.md) · [Validation benchmark](docs/validation.md) · [Locksmith correspondence](docs/locksmith-parity.md)

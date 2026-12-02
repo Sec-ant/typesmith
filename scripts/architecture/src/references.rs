@@ -6,8 +6,13 @@ use syn::{
     visit::{self, Visit},
 };
 
-type Names = BTreeSet<String>;
-pub(super) type Exports = BTreeMap<String, String>;
+pub(super) type Names = BTreeSet<String>;
+
+#[derive(Default)]
+pub(super) struct Exports {
+    symbols: BTreeMap<String, String>,
+    modules: Names,
+}
 
 // Expand Rust use trees into a path and the local (possibly renamed) binding.
 fn bindings(tree: &UseTree, prefix: &mut Vec<String>, output: &mut Vec<(Vec<String>, String)>) {
@@ -42,10 +47,13 @@ fn bindings(tree: &UseTree, prefix: &mut Vec<String>, output: &mut Vec<(Vec<Stri
 }
 
 pub(super) fn facade(file: &File) -> Result<Exports, String> {
-    let mut exports = Exports::new();
+    let mut exports = BTreeMap::new();
+    let mut modules = Names::new();
     for item in &file.items {
         match item {
-            Item::Mod(module) if module.content.is_none() => {}
+            Item::Mod(module) if module.content.is_none() => {
+                modules.insert(module.ident.to_string());
+            }
             Item::Use(item) if matches!(item.vis, syn::Visibility::Public(_)) => {
                 let mut paths = Vec::new();
                 bindings(&item.tree, &mut Vec::new(), &mut paths);
@@ -67,7 +75,9 @@ pub(super) fn facade(file: &File) -> Result<Exports, String> {
     for name in exports.clone().keys() {
         let mut origin = &exports[name];
         let mut visited = Names::new();
-        while let Some(next) = exports.get(origin) {
+        while !modules.contains(origin)
+            && let Some(next) = exports.get(origin)
+        {
             if !visited.insert(origin.clone()) {
                 return Err(format!("cyclic facade alias at {origin}"));
             }
@@ -75,20 +85,35 @@ pub(super) fn facade(file: &File) -> Result<Exports, String> {
         }
         exports.insert(name.clone(), origin.clone());
     }
-    Ok(exports)
+    Ok(Exports {
+        symbols: exports,
+        modules,
+    })
 }
 
-pub(super) fn references(file: &File, module: Vec<String>, exports: &Exports, cli: bool) -> Names {
+// File-backed and inline modules resolve aliases against the same parent stack.
+pub(super) fn module_aliases(file: &File, cli: bool, parents: &[Names]) -> Names {
     let root = if cli { "typesmith" } else { "crate" };
+    scoped_aliases(&Names::from([root.into()]), parents, None, &file.items)
+}
+
+pub(super) fn references(
+    file: &File,
+    module: Vec<String>,
+    exports: &Exports,
+    cli: bool,
+    parents: Vec<Names>,
+) -> Names {
+    let module_aliases = module_aliases(file, cli, &parents);
     let mut refs = References {
         module,
         exports,
         cli,
         layers: Names::new(),
-        crate_aliases: Names::new(),
-        parent_scopes: Vec::new(),
+        crate_aliases: module_aliases.clone(),
+        module_aliases,
+        parent_scopes: parents,
     };
-    refs.crate_aliases = scoped_aliases(&Names::from([root.into()]), &[], &file.items);
     refs.visit_file(file);
     refs.layers
 }
@@ -98,6 +123,7 @@ pub(super) fn references(file: &File, module: Vec<String>, exports: &Exports, cl
 fn scoped_aliases<'a>(
     inherited: &Names,
     parents: &[Names],
+    module: Option<&Names>,
     items: impl IntoIterator<Item = &'a Item>,
 ) -> Names {
     let mut aliases = inherited.clone();
@@ -127,7 +153,9 @@ fn scoped_aliases<'a>(
     loop {
         let count = aliases.len();
         for (path, name) in &imports {
-            if root_alias_end(path, &aliases, parents) == Some(path.len()) {
+            if root_alias_end(path, &aliases, module.unwrap_or(&aliases), parents)
+                == Some(path.len())
+            {
                 aliases.insert(name.clone());
             }
         }
@@ -138,14 +166,19 @@ fn scoped_aliases<'a>(
 }
 
 // For an explicitly qualified alias, lookup starts in that module's scope.
-fn root_alias_end(path: &[String], aliases: &Names, parents: &[Names]) -> Option<usize> {
+fn root_alias_end(
+    path: &[String],
+    aliases: &Names,
+    module: &Names,
+    parents: &[Names],
+) -> Option<usize> {
     let first = path.first()?;
     let (scope, offset) = match first.as_str() {
         "super" => {
             let up = path.iter().take_while(|s| s.as_str() == "super").count();
             (parents.get(parents.len().checked_sub(up)?)?, up)
         }
-        "self" => (aliases, 1),
+        "self" => (module, 1),
         _ => (aliases, 0),
     };
     scope.contains(path.get(offset)?).then_some(offset + 1)
@@ -157,6 +190,7 @@ struct References<'a> {
     cli: bool,
     layers: Names,
     crate_aliases: Names,
+    module_aliases: Names,
     parent_scopes: Vec<Names>,
 }
 
@@ -165,21 +199,30 @@ impl References<'_> {
         let Some(first) = path.first() else {
             return;
         };
-        let name = if let Some(end) = root_alias_end(path, &self.crate_aliases, &self.parent_scopes)
-        {
-            path.get(end)
-        } else if !self.cli && (first == "super" || first == "self") {
+        let offset = if let Some(end) = root_alias_end(
+            path,
+            &self.crate_aliases,
+            &self.module_aliases,
+            &self.parent_scopes,
+        ) {
+            end
+        } else if !self.cli && first == "super" {
             let parents = path.iter().take_while(|s| s.as_str() == "super").count();
             if parents != self.module.len() {
                 return;
             }
-            path.get(parents)
+            parents
         } else {
             return;
         };
-        if let Some(name) = name {
+        let Some(name) = path.get(offset) else { return };
+        // A function and a module can have the same name in different namespaces.
+        // Intermediate path components resolve in Rust's type/module namespace.
+        if offset + 1 < path.len() && self.exports.modules.contains(name) {
+            self.layers.insert(name.clone());
+        } else {
             self.layers
-                .insert(self.exports.get(name).unwrap_or(name).clone());
+                .insert(self.exports.symbols.get(name).unwrap_or(name).clone());
         }
     }
 
@@ -226,12 +269,18 @@ impl<'ast> Visit<'ast> for References<'_> {
         };
         self.module.push(item.ident.to_string());
         self.parent_scopes
-            .push(std::mem::take(&mut self.crate_aliases));
+            .push(std::mem::take(&mut self.module_aliases));
         let root = if self.cli { "typesmith" } else { "crate" };
-        self.crate_aliases =
-            scoped_aliases(&Names::from([root.into()]), &self.parent_scopes, items);
+        self.module_aliases = scoped_aliases(
+            &Names::from([root.into()]),
+            &self.parent_scopes,
+            None,
+            items,
+        );
+        let outer = std::mem::replace(&mut self.crate_aliases, self.module_aliases.clone());
         visit::visit_item_mod(self, item);
-        self.crate_aliases = self.parent_scopes.pop().expect("entered module");
+        self.crate_aliases = outer;
+        self.module_aliases = self.parent_scopes.pop().expect("entered module");
         self.module.pop();
     }
 
@@ -240,7 +289,12 @@ impl<'ast> Visit<'ast> for References<'_> {
             syn::Stmt::Item(item) => Some(item),
             _ => None,
         });
-        let aliases = scoped_aliases(&self.crate_aliases, &self.parent_scopes, items);
+        let aliases = scoped_aliases(
+            &self.crate_aliases,
+            &self.parent_scopes,
+            Some(&self.module_aliases),
+            items,
+        );
         let outer = std::mem::replace(&mut self.crate_aliases, aliases);
         visit::visit_block(self, block);
         self.crate_aliases = outer;
@@ -298,6 +352,7 @@ mod tests {
                 vec!["model".into()],
                 &exports,
                 false,
+                Vec::new(),
             );
             assert_eq!(refs, Names::from(["ops".into()]), "{src}");
         }
@@ -311,8 +366,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            exports,
-            Exports::from([
+            exports.symbols,
+            BTreeMap::from([
                 ("planning".into(), "ops".into()),
                 ("Plan".into(), "ops".into())
             ])
@@ -346,7 +401,13 @@ mod tests {
                 let _: (local_only::Unrelated, nested_only::Unrelated, outer::FromSibling);
             }
         };
-        let refs = references(&file, vec!["model".into()], &Exports::new(), false);
+        let refs = references(
+            &file,
+            vec!["model".into()],
+            &Exports::default(),
+            false,
+            Vec::new(),
+        );
         assert_eq!(
             refs,
             [
@@ -358,6 +419,56 @@ mod tests {
             ]
             .map(String::from)
             .into()
+        );
+    }
+    #[test]
+    fn a_value_export_cannot_redirect_a_module_path() {
+        let exports = facade(&syn::parse_quote! {
+            mod checker; mod ops;
+            pub use checker::run as ops;
+            pub use ops::Repair;
+            pub use crate::Repair as Action;
+        })
+        .unwrap();
+        for (src, origin) in [
+            ("fn f() { crate::ops(); }", "checker"),
+            ("fn f(_: crate::ops::Repair) {}", "ops"),
+            ("fn f(_: crate::Action) {}", "ops"),
+        ] {
+            assert_eq!(
+                references(
+                    &syn::parse_file(src).unwrap(),
+                    vec!["recovery".into()],
+                    &exports,
+                    false,
+                    Vec::new()
+                ),
+                Names::from([origin.into()])
+            );
+        }
+    }
+
+    #[test]
+    fn file_backed_children_and_self_paths_use_the_enclosing_module_aliases() {
+        let parent = syn::parse_quote! { use crate as root; mod child; };
+        let child = syn::parse_quote! {
+            use super::root as from_parent;
+            fn f() {
+                use std as from_parent;
+                use self::from_parent as module_root;
+                let _: (self::from_parent::ops::Repair, module_root::checker::Report, from_parent::io::Error);
+            }
+        };
+        let parents = vec![Names::new(), module_aliases(&parent, false, &[])];
+        assert_eq!(
+            references(
+                &child,
+                vec!["model".into(), "child".into()],
+                &Exports::default(),
+                false,
+                parents
+            ),
+            Names::from(["ops".into(), "checker".into()])
         );
     }
 }
