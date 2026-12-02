@@ -7,12 +7,12 @@ use super::patch::{Edit, Edits, read_source};
 use crate::{
     git::{Repository, safe_relative},
     model::Diagnostic,
-    recovery::History,
+    recovery::{History, Migration},
     rewrite,
 };
 
 pub(super) enum Plan {
-    Edits(Edits),
+    Edits(Edits, BTreeSet<Migration>),
     Manual(&'static str),
 }
 
@@ -47,6 +47,7 @@ pub(super) fn plan(
             .push(diagnostic);
     }
     let mut edits = BTreeMap::new();
+    let mut migrations = BTreeSet::new();
     for (path, errors) in by_file {
         let Some(committed) = repo.source(&repo.head, path)? else {
             return Ok(Plan::Manual(
@@ -87,12 +88,16 @@ pub(super) fn plan(
                     "diagnostic does not identify a supported named import",
                 ));
             };
-            let Some(new) = history.destination(path, import)? else {
+            let Some(migration) = history.destination(path, import)? else {
                 return Ok(Plan::Manual(
                     "merge parents do not identify a unique matching import migration",
                 ));
             };
-            replacements.insert((import.literal.start + 1, import.literal.end - 1), new);
+            replacements.insert(
+                (import.literal.start + 1, import.literal.end - 1),
+                migration.module.clone(),
+            );
+            migrations.insert(migration);
         }
         let mut candidate = original.clone();
         for ((start, end), new) in replacements.into_iter().rev() {
@@ -106,5 +111,5 @@ pub(super) fn plan(
             },
         );
     }
-    Ok(Plan::Edits(edits))
+    Ok(Plan::Edits(edits, migrations))
 }

@@ -5,7 +5,24 @@ use crate::{
     model::RepairOutcome,
 };
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+// Resolve leading parent steps from the actual invocation directory. Remaining
+// components (including project symlinks) belong to the candidate tree.
+fn project_location(mut directory: PathBuf, project: &Path) -> PathBuf {
+    let mut parts = project.components().peekable();
+    while let Some(component) = parts.peek() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                directory.pop();
+            }
+            _ => break,
+        }
+        parts.next();
+    }
+    directory.join(parts.collect::<PathBuf>())
+}
 
 /// Inputs for checking a prospective merge of two Git commits.
 pub struct MergeOptions {
@@ -39,6 +56,9 @@ pub enum MergeOutcome {
         /// Repository-relative paths requiring Git conflict resolution.
         #[serde(serialize_with = "crate::model::serialize_paths")]
         paths: Vec<PathBuf>,
+        /// Git's explanation when the conflict has no unmerged index entries.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        messages: Vec<String>,
     },
     /// The caller's installed project inputs cannot validate this candidate.
     Incompatible {
@@ -53,7 +73,9 @@ pub fn merge(options: &MergeOptions) -> Result<MergeOutcome, String> {
     let source = Repository::open(&options.directory, "HEAD")?;
     let scratch = engine::scratch(&source.root)?;
     let base_tree = match source.candidate(&options.ours, &options.theirs, scratch.path())? {
-        GitMerge::Conflict(paths) => return Ok(MergeOutcome::Conflicted { paths }),
+        GitMerge::Conflict { paths, messages } => {
+            return Ok(MergeOutcome::Conflicted { paths, messages });
+        }
         GitMerge::Submodule(path) => {
             return Ok(MergeOutcome::Incompatible {
                 reason: format!(
@@ -69,7 +91,7 @@ pub fn merge(options: &MergeOptions) -> Result<MergeOutcome, String> {
         .directory
         .canonicalize()
         .map_err(|e| e.to_string())?;
-    let project = here.join(&options.project);
+    let project = project_location(here, &options.project);
     let relative = project
         .strip_prefix(&source.root)
         .map_err(|_| "project must be inside the source repository")?;

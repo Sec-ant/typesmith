@@ -3,6 +3,7 @@ mod apply;
 mod environment;
 mod patch;
 mod planning;
+mod providers;
 mod snapshot;
 
 use crate::{checker, git::Repository, model::RepairOutcome};
@@ -72,7 +73,15 @@ pub(super) fn verify(
             return Ok(None);
         }
         let files = checker::source_files(executable, root, project)?;
-        Ok(untracked.intersection(&files).next().map(|path| {
+        let input = untracked.iter().find(|path| {
+            files.contains(*path)
+                || path.as_path() == project
+                || (path.file_name().is_some_and(|name| name == "package.json")
+                    && path.parent().is_some_and(|directory| {
+                        files.iter().any(|file| file.starts_with(directory))
+                    }))
+        });
+        Ok(input.map(|path| {
             format!(
                 "the selected project uses an untracked input: {}",
                 path.display()
@@ -80,6 +89,13 @@ pub(super) fn verify(
         }))
     };
     if diagnostics.is_empty() {
+        if target == Target::Candidate
+            && checker::external_sources(executable, &repo.root, project)?
+        {
+            return Err(
+                "the selected project imports sources outside the isolated Git tree".into(),
+            );
+        }
         if let Some(reason) = untracked_input(&repo.root)? {
             return unresolved(&reason);
         }
@@ -88,10 +104,13 @@ pub(super) fn verify(
     if report.external_roots {
         return unresolved("cannot verify changes to a project with roots outside the checkout");
     }
-    let edits = match plan(repo, &diagnostics, project, &report.roots)? {
+    let (edits, migrations) = match plan(repo, &diagnostics, project, &report.roots)? {
         Plan::Manual(reason) => return unresolved(reason),
-        Plan::Edits(edits) => edits,
+        Plan::Edits(edits, migrations) => (edits, migrations),
     };
+    if checker::external_sources(executable, &repo.root, project)? {
+        return unresolved("the selected project imports sources outside the checkout");
+    }
     if let Some(path) = repo.dirty_input(project)? {
         return unresolved(&format!(
             "tracked compilation input {} differs from the selected merge",
@@ -133,6 +152,12 @@ pub(super) fn verify(
         });
     }
     if let Some(reason) = untracked_input(preview)? {
+        return unresolved(&reason);
+    }
+    if checker::external_sources(executable, preview, project)? {
+        return unresolved("the candidate imports sources outside the checkout");
+    }
+    if let Some(reason) = providers::verify(repo, preview, executable, project, &migrations)? {
         return unresolved(&reason);
     }
     let patch = patch::unified(&edits);

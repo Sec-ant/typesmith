@@ -68,7 +68,20 @@ pub(super) fn installations(source: &Path, destination: &Path) -> Result<Vec<Pat
     let mut pending = vec![PathBuf::new()];
     while let Some(path) = pending.pop() {
         let node_modules = path.join("node_modules");
-        if source.join(&node_modules).is_dir()
+        let source_modules = source.join(&node_modules);
+        let installed = match fs::metadata(&source_modules) {
+            Ok(metadata) => metadata.is_dir(),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                false
+            }
+            Err(err) => return Err(at(&source_modules, err)),
+        };
+        if installed
             && !destination
                 .join(&node_modules)
                 .try_exists()
@@ -91,12 +104,13 @@ pub(super) fn installations(source: &Path, destination: &Path) -> Result<Vec<Pat
 
 pub(super) fn install(source: &Path, destination: &Path, path: &Path) -> Result<(), String> {
     let source_path = source.join(path);
-    if fs::symlink_metadata(&source_path)
+    if source_path
+        .canonicalize()
         .map_err(|e| at(&source_path, e))?
-        .is_symlink()
+        != source_path
     {
         return Err(format!(
-            "cannot transplant symlinked installation root {}",
+            "cannot transplant an installation through a source directory symlink: {}",
             path.display()
         ));
     }
@@ -112,25 +126,26 @@ fn at(path: &Path, error: io::Error) -> String {
 fn copy_link(source: &Path, copy: &Path, root: &Path, destination: &Path) -> io::Result<()> {
     let target = fs::read_link(source)?;
     let original = source.parent().expect("entry has a parent").join(&target);
-    // Canonicalization resolves workspace links through aliases (e.g. /var on macOS).
-    // Keep dangling and cyclic links as links without traversing their directories.
-    let absolute = match original.canonicalize() {
-        Ok(resolved) => resolved,
-        Err(_) => {
-            let mut resolved = PathBuf::new();
-            for component in original.components() {
-                if component == Component::ParentDir {
-                    resolved.pop();
-                } else {
-                    resolved.push(component);
-                }
-            }
-            resolved
+    let mut lexical = PathBuf::new();
+    for component in original.components() {
+        if component == Component::ParentDir {
+            lexical.pop();
+        } else {
+            lexical.push(component);
         }
-    };
-    let target = match absolute.strip_prefix(root) {
+    }
+    // Preserve the intermediate link (e.g. node_modules/api -> ../current).
+    // The candidate may point "current" at another tracked workspace.
+    let target = match lexical.strip_prefix(root) {
+        Ok(_) if target.is_relative() => target,
         Ok(relative) => destination.join(relative),
-        Err(_) => absolute,
+        Err(_) => {
+            let physical = original.canonicalize().unwrap_or(lexical);
+            match physical.strip_prefix(root) {
+                Ok(relative) => destination.join(relative),
+                Err(_) => physical,
+            }
+        }
     };
     #[cfg(unix)]
     return std::os::unix::fs::symlink(target, copy);
@@ -199,5 +214,24 @@ mod tests {
         let preview = copy_tree(&root).unwrap();
         assert_eq!(fs::read(preview.path().join("dep.ts")).unwrap(), b"shared");
         assert!(replace(preview.path(), Path::new("dep.ts"), "changed").is_err());
+    }
+
+    #[test]
+    fn a_dependency_link_follows_the_workspace_alias_in_the_candidate() {
+        let source = tempfile::tempdir().unwrap();
+        let candidate = tempfile::tempdir().unwrap();
+        let root = source.path().canonicalize().unwrap();
+        for (dir, provider) in [(root.as_path(), "v1"), (candidate.path(), "v2")] {
+            fs::create_dir(dir.join(provider)).unwrap();
+            fs::write(dir.join(provider).join("api.d.ts"), provider).unwrap();
+            symlink(provider, dir.join("current")).unwrap();
+        }
+        fs::create_dir(root.join("node_modules")).unwrap();
+        symlink("../current", root.join("node_modules/api")).unwrap();
+        install(&root, candidate.path(), Path::new("node_modules")).unwrap();
+        assert_eq!(
+            fs::read(candidate.path().join("node_modules/api/api.d.ts")).unwrap(),
+            b"v2"
+        );
     }
 }

@@ -15,7 +15,8 @@ pub struct RepairOptions {
     pub revision: String,
     /// TSRS binary on PATH or a path to an installed executable.
     pub checker: PathBuf,
-    /// Apply the verified patch to the working tree.
+    /// Apply the verified patch to the working tree. Give Typesmith exclusive edit
+    /// access to the target files for the duration of the write.
     pub write: bool,
 }
 

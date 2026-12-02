@@ -12,6 +12,15 @@ use crate::{
     rewrite::{Import, imports},
 };
 
+/// Historical import evidence whose module targets still need a compiler resolution check.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Migration {
+    pub(super) donor: String,
+    pub(super) consumer: PathBuf,
+    pub(super) module: String,
+    pub(super) witnesses: BTreeSet<PathBuf>,
+}
+
 pub(super) struct History<'a> {
     repo: &'a Repository,
     base: String,
@@ -65,7 +74,7 @@ impl<'a> History<'a> {
         &mut self,
         path: &Path,
         broken: &Import,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<Migration>, String> {
         let base = self.base.clone();
         let parents = self.parents.clone();
         for revision in [&base, &parents[0], &parents[1]] {
@@ -143,7 +152,7 @@ impl<'a> History<'a> {
         for revision in [&parents[migrating], &head] {
             self.prefetch(revision, &eligible)?;
         }
-        let mut destinations = BTreeSet::new();
+        let mut destinations = BTreeMap::<String, BTreeSet<PathBuf>>::new();
         for witness in eligible {
             let dir = witness.parent().expect("eligible witness has a parent");
             let before = &self.parsed[&base][witness];
@@ -163,10 +172,22 @@ impl<'a> History<'a> {
                     if relative(&new.module) && dir != directory {
                         continue;
                     }
+                    if !self.policies[migrating]
+                        .as_ref()
+                        .expect("read donor policy")
+                        .compatible(dir, &broken.module, &new.module)
+                    {
+                        // A historical peer moved into another package or module mode.
+                        // Its surviving import text no longer establishes the provider.
+                        return Ok(None);
+                    }
                     if !before.iter().any(|i| i.matches(new))
                         && merged.iter().any(|i| i.matches(new))
                     {
-                        destinations.insert(new.module.clone());
+                        destinations
+                            .entry(new.module.clone())
+                            .or_default()
+                            .insert(witness.to_owned());
                     }
                 }
             }
@@ -174,12 +195,20 @@ impl<'a> History<'a> {
                 return Ok(None);
             }
         }
-        Ok(destinations.pop_first().filter(|destination| {
-            self.policies[migrating]
-                .as_ref()
-                .expect("read donor policy")
-                .compatible(directory, &broken.module, destination)
-        }))
+        Ok(destinations
+            .pop_first()
+            .filter(|(destination, _)| {
+                self.policies[migrating]
+                    .as_ref()
+                    .expect("read donor policy")
+                    .compatible(directory, &broken.module, destination)
+            })
+            .map(|(module, witnesses)| Migration {
+                donor: parents[migrating].clone(),
+                consumer: path.to_owned(),
+                module,
+                witnesses,
+            }))
     }
 }
 

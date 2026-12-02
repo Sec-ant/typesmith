@@ -161,6 +161,9 @@ fn merge_reports_a_dependency_change_before_reusing_the_callers_install() {
     git(root, &["switch", "-q", "ours"]);
     fs::write(root.join("readme.txt"), "ours").unwrap();
     commit(root, "add note");
+    let absent_install = merge(root, &["--json"], OsStr::new("unavailable-checker"), 1);
+    let absent: serde_json::Value = serde_json::from_slice(&absent_install.stdout).unwrap();
+    assert_eq!(absent["status"], "incompatible");
     let dep = root.join("node_modules/api");
     fs::create_dir_all(&dep).unwrap();
     fs::write(
@@ -190,6 +193,36 @@ fn merge_reports_a_dependency_change_before_reusing_the_callers_install() {
         fs::read(dep.join("package.json")).unwrap(),
         br#"{"name":"api","version":"1.0.0","types":"index.d.ts"}"#
     );
+}
+
+#[test]
+fn changed_file_dependency_contents_require_a_prepared_installation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-qb", "ours"]);
+    fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+    fs::write(root.join("tsconfig.json"), "{}").unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"dependencies":{"api":"file:./api.tgz"}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("api.tgz"), [0x1f, 0x8b, 0xff, 1]).unwrap();
+    commit(root, "pin local archive");
+    git(root, &["switch", "-qc", "topic"]);
+    fs::write(root.join("api.tgz"), [0x1f, 0x8b, 0xff, 2]).unwrap();
+    commit(root, "replace contents of the archive");
+    git(root, &["switch", "-q", "ours"]);
+    fs::create_dir_all(root.join("node_modules/api")).unwrap();
+    let output = merge(
+        root,
+        &["--write-tree", "--json"],
+        OsStr::new("unavailable-checker"),
+        1,
+    );
+    let outcome: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outcome["status"], "incompatible");
+    assert!(outcome["reason"].as_str().unwrap().contains("api.tgz"));
 }
 
 #[test]
@@ -319,4 +352,139 @@ fn merge_requires_an_initialized_checkout_to_check_submodule_sources() {
     assert_eq!(outcome["status"], "incompatible");
     assert!(outcome["reason"].as_str().unwrap().contains("submodule"));
     assert!(outcome["tree"].is_null());
+}
+
+fn directory_rename_history(root: &Path, collision: bool) {
+    git(root, &["init", "-qb", "ours"]);
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{"compilerOptions":{"types":[],"lib":["es5"]},"files":["app.ts"]}"#,
+    )
+    .unwrap();
+    fs::write(root.join("app.ts"), "export {};\n").unwrap();
+    fs::create_dir(root.join("z")).unwrap();
+    fs::write(root.join("z/base.txt"), "entry\n").unwrap();
+    commit(root, "publish directory");
+    git(root, &["branch", "topic"]);
+    git(root, &["mv", "z", "y"]);
+    commit(root, "rename directory");
+    git(root, &["switch", "-q", "topic"]);
+    fs::write(root.join("z/extra.txt"), "added under original directory\n").unwrap();
+    if collision {
+        fs::create_dir(root.join("y")).unwrap();
+        fs::write(root.join("y/extra.txt"), "already at destination\n").unwrap();
+    }
+    commit(root, "add a file under the original directory");
+    git(root, &["switch", "-q", "ours"]);
+}
+
+#[test]
+fn implicit_directory_collision_has_conflict_details_without_unmerged_index_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    directory_rename_history(root, true);
+    git(root, &["config", "merge.directoryRenames", "conflict"]);
+    let output = merge(root, &["--json"], OsStr::new("unavailable-checker"), 1);
+    let outcome: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outcome["status"], "conflicted");
+    assert_eq!(
+        outcome["paths"],
+        serde_json::json!(["y/extra.txt", "z/extra.txt"])
+    );
+    assert!(
+        outcome["messages"].as_array().unwrap().iter().any(|m| m
+            .as_str()
+            .unwrap()
+            .contains("y/extra.txt")
+            && m.as_str().unwrap().contains("z/extra.txt"))
+    );
+}
+
+#[test]
+#[ignore = "requires TSRS; just replay supplies the pinned executable"]
+fn source_policy_selects_the_destination_of_additions_under_a_renamed_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    directory_rename_history(root, false);
+    let checker = std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into());
+    for (directory, diff_renames, merge_renames, expected) in [
+        ("yes", true, None, "y/extra.txt"),
+        ("off", true, None, "z/extra.txt"),
+        ("yes", false, None, "z/extra.txt"),
+        ("yes", false, Some(true), "y/extra.txt"),
+        ("yes", true, Some(false), "z/extra.txt"),
+    ] {
+        git(root, &["config", "merge.directoryRenames", directory]);
+        git(root, &["config", "diff.renames", &diff_renames.to_string()]);
+        if let Some(setting) = merge_renames {
+            git(root, &["config", "merge.renames", &setting.to_string()]);
+        }
+        let expected_tree = git(root, &["merge-tree", "--write-tree", "ours", "topic"]);
+        let output = merge(root, &["--write-tree"], &checker, 0);
+        assert_eq!(output.stdout, expected_tree);
+        let tree = std::str::from_utf8(&output.stdout).unwrap().trim();
+        assert_eq!(
+            git(root, &["show", &format!("{tree}:{expected}")]),
+            b"added under original directory\n"
+        );
+    }
+}
+
+#[test]
+fn source_driver_registered_under_a_builtin_name_is_reported() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-qb", "ours"]);
+    fs::write(root.join(".gitattributes"), "*.txt merge=union\n").unwrap();
+    fs::write(root.join("items.txt"), "base\n").unwrap();
+    commit(root, "use a named merge driver");
+    git(root, &["branch", "topic"]);
+    fs::write(root.join("items.txt"), "ours\n").unwrap();
+    commit(root, "ours");
+    git(root, &["switch", "-q", "topic"]);
+    fs::write(root.join("items.txt"), "topic\n").unwrap();
+    commit(root, "topic");
+    git(root, &["switch", "-q", "ours"]);
+    git(root, &["config", "merge.union.driver", "false"]);
+    let output = merge(root, &["--json"], OsStr::new("unavailable-checker"), 2);
+    let outcome: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(outcome["status"], "error");
+    let reason = outcome["message"].as_str().unwrap();
+    assert!(
+        reason.contains("union") && reason.contains("overrides"),
+        "{reason}"
+    );
+}
+
+#[test]
+#[ignore = "requires TSRS; just replay supplies the pinned executable"]
+fn checks_a_parent_project_after_the_other_branch_removes_the_invoking_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let caller = root.join("old-directory");
+    git(root, &["init", "-qb", "ours"]);
+    fs::create_dir(&caller).unwrap();
+    fs::write(caller.join("notes.txt"), "old notes").unwrap();
+    fs::write(
+        root.join("tsconfig.json"),
+        r#"{"compilerOptions":{"module":"esnext","types":[],"lib":["es5"]},"files":["entry.ts"]}"#,
+    )
+    .unwrap();
+    fs::write(root.join("entry.ts"), "export const value = 1;").unwrap();
+    commit(root, "base");
+    git(root, &["switch", "-qc", "topic"]);
+    git(root, &["rm", "-qr", "old-directory"]);
+    commit(root, "remove the directory used to launch Typesmith");
+    git(root, &["switch", "-q", "ours"]);
+    let checker = std::env::var_os("TSRS_BIN").unwrap_or_else(|| "tsrs".into());
+    let preview = merge(
+        &caller,
+        &["-p", "../tsconfig.json", "--check", "--json"],
+        &checker,
+        0,
+    );
+    let output: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(output["status"], "checked");
+    assert_eq!(output["result"]["status"], "clean");
+    assert!(caller.join("notes.txt").is_file());
 }

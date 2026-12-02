@@ -2,6 +2,7 @@ use crate::git::safe_relative;
 use similar::TextDiff;
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -44,12 +45,29 @@ fn header(prefix: &str, path: &Path) -> String {
 pub(super) fn unified(edits: &Edits) -> String {
     let mut patch = String::new();
     for (path, edit) in edits {
-        patch.push_str(
-            &TextDiff::from_lines(&edit.original, &edit.candidate)
-                .unified_diff()
-                .header(&header("a", path), &header("b", path))
-                .to_string(),
-        );
+        if edit.original == edit.candidate {
+            continue;
+        }
+        // Git counts LF-delimited lines. A lone CR, including at EOF, is data.
+        let old: Vec<_> = edit.original.split_inclusive('\n').collect();
+        let new: Vec<_> = edit.candidate.split_inclusive('\n').collect();
+        let diff = TextDiff::from_slices(&old, &new);
+        writeln!(
+            patch,
+            "--- {}\n+++ {}",
+            header("a", path),
+            header("b", path)
+        )
+        .unwrap();
+        for hunk in diff.unified_diff().iter_hunks() {
+            writeln!(patch, "{}", hunk.header()).unwrap();
+            for change in hunk.iter_changes() {
+                write!(patch, "{}{}", change.tag(), change.value()).unwrap();
+                if !change.value().ends_with('\n') {
+                    patch.push_str("\n\\ No newline at end of file\n");
+                }
+            }
+        }
     }
     patch
 }

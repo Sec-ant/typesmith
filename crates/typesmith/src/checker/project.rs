@@ -65,6 +65,10 @@ fn resolve(path: &Path) -> Result<PathBuf, String> {
             ) =>
         {
             let parent = path.parent().ok_or_else(|| error.to_string())?;
+            if path.is_symlink() {
+                let target = std::fs::read_link(path).map_err(|e| e.to_string())?;
+                return resolve(&parent.join(target));
+            }
             let mut physical = resolve(parent)?;
             match path.components().next_back() {
                 Some(Component::Normal(part)) => physical.push(part),
@@ -117,6 +121,34 @@ impl ProjectConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn includes_follow_dangling_links_to_their_future_target_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        let config: ProjectConfig = serde_json::from_str(
+            r#"{"compilerOptions":{},"files":["./a.ts"],"include":["generated/**/*.ts"]}"#,
+        )
+        .unwrap();
+        let link = root.join("pkg/generated");
+        std::os::unix::fs::symlink("../../future-output", &link).unwrap();
+        assert!(
+            config
+                .scope(&root, Path::new("pkg/tsconfig.json"))
+                .unwrap()
+                .1
+        );
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("../future-output", link).unwrap();
+        assert!(
+            !config
+                .scope(&root, Path::new("pkg/tsconfig.json"))
+                .unwrap()
+                .1
+        );
+    }
 
     #[test]
     fn an_external_include_remains_external_even_when_it_matches_nothing() {

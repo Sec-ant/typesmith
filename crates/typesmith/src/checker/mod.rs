@@ -1,10 +1,12 @@
 //! Run the project checker and preserve its complete, location-aware diagnostics.
 
 use crate::model::Diagnostic;
+mod inputs;
 mod project;
+mod trace;
 
 use project::ProjectConfig;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -66,11 +68,7 @@ fn output(cmd: &mut Command, project: &Path) -> Result<Output, String> {
     })
 }
 
-fn run_check(
-    executable: &Path,
-    root: &Path,
-    project: &Path,
-) -> Result<(ProjectConfig, Vec<Diagnostic>), String> {
+fn checked_config(executable: &Path, root: &Path, project: &Path) -> Result<ProjectConfig, String> {
     // Use the compiler's expanded configuration to support JSONC, extends, and globs.
     // A solution config can otherwise return status 0 without checking its references.
     let expanded = output(
@@ -84,62 +82,95 @@ fn run_check(
         format!("expected a JSON project configuration from tsrs --showConfig: {error}")
     })?;
     config.checkable(project)?;
+    Ok(config)
+}
+
+/// Resolve the requested importer/specifier pairs in a single TSRS trace.
+/// Unresolved, ambiguous and externally resolved modules have no entry.
+pub(super) fn resolutions(
+    executable: &Path,
+    root: &Path,
+    project: &Path,
+    queries: &BTreeSet<(PathBuf, String)>,
+) -> Result<BTreeMap<(PathBuf, String), PathBuf>, String> {
+    checked_config(executable, root, project)?;
+    trace::read(executable, root, project, queries)
+}
+
+fn run_check(
+    executable: &Path,
+    root: &Path,
+    project: &Path,
+) -> Result<(ProjectConfig, Vec<Diagnostic>), String> {
+    let config = checked_config(executable, root, project)?;
     let scratch =
         tempfile::tempdir().map_err(|error| format!("create checker scratch: {error}"))?;
     // --noEmit alone still writes (and reuses) .tsbuildinfo for composite projects.
-    let output = output(
-        command(executable, root, project)
-            .args([
-                "--noEmit",
-                "--noCheck",
-                "false",
-                "--diagnostics",
-                "false",
-                "--extendedDiagnostics",
-                "false",
-                "--listFiles",
-                "false",
-                "--explainFiles",
-                "false",
-                "--traceResolution",
-                "false",
-                "--tsBuildInfoFile",
-            ])
-            .arg(scratch.path().join("check.tsbuildinfo")),
-        project,
-    )?;
-    if !output.stderr.is_empty() || !matches!(output.status.code(), Some(0..=2)) {
-        return Err(failure(&output));
+    let check_command = || {
+        let mut cmd = command(executable, root, project);
+        cmd.args([
+            "--noEmit",
+            "--noCheck",
+            "false",
+            "--diagnostics",
+            "false",
+            "--extendedDiagnostics",
+            "false",
+            "--listFiles",
+            "false",
+            "--explainFiles",
+            "false",
+            "--traceResolution",
+            "false",
+            "--tsBuildInfoFile",
+        ])
+        .arg(scratch.path().join("check.tsbuildinfo"));
+        cmd
+    };
+    let result = output(&mut check_command(), project)?;
+    if !result.stderr.is_empty() || !matches!(result.status.code(), Some(0..=2)) {
+        return Err(failure(&result));
     }
-    let stdout = std::str::from_utf8(&output.stdout)
+    let stdout = std::str::from_utf8(&result.stdout)
         .map_err(|error| format!("invalid UTF-8 in tsrs output: {error}"))?;
     let diagnostics = parse_diagnostics(stdout, root)?;
-    if output.status.success() != diagnostics.is_empty() {
-        return Err(failure(&output));
+    if result.status.success() != diagnostics.is_empty() {
+        return Err(failure(&result));
     }
     let config_path = project::config_path(root, project);
-    if diagnostics.iter().any(|d| {
-        // These codes specifically identify an invalid compiler option or option combination.
-        matches!(
-            d.code,
-            5023 | 5024 | 5052 | 5069 | 5095 | 5109 | 5110 | 6046 | 6266
-        ) || d
-            .file
-            .as_ref()
-            .is_some_and(|path| root.join(path) == config_path)
-    }) {
-        return Err(failure(&output));
+    if diagnostics
+        .iter()
+        .any(|d| d.file.as_ref().is_some_and(|p| root.join(p) == config_path))
+    {
+        return Err(failure(&result));
+    }
+    // Inherited options can lose their diagnostic location. Listing the program
+    // validates compiler options without reporting type errors such as TS2318.
+    if diagnostics.iter().any(|d| d.file.is_none())
+        && !output(check_command().arg("--listFilesOnly"), project)?
+            .status
+            .success()
+    {
+        return Err(failure(&result));
     }
     Ok((config, diagnostics))
 }
 
-/// List an already-inspected project's inputs, including the original spelling
-/// of a symlink that participates in module resolution and its physical target.
-pub(super) fn source_files(
+/// Detect project inputs outside an already-inspected worktree and its mirrored installation.
+pub(super) fn external_sources(
     executable: &Path,
     root: &Path,
     project: &Path,
-) -> Result<BTreeSet<PathBuf>, String> {
+) -> Result<bool, String> {
+    inputs::external(executable, root, project)
+}
+
+fn listing(
+    executable: &Path,
+    root: &Path,
+    project: &Path,
+    explain: bool,
+) -> Result<String, String> {
     let listing = output(
         command(executable, root, project).args([
             "--listFilesOnly",
@@ -151,15 +182,23 @@ pub(super) fn source_files(
             "--extendedDiagnostics",
             "false",
             "--explainFiles",
-            "false",
+            if explain { "true" } else { "false" },
         ]),
         project,
     )?;
     if !listing.status.success() || !listing.stderr.is_empty() {
         return Err(failure(&listing));
     }
-    let text =
-        std::str::from_utf8(&listing.stdout).map_err(|e| format!("invalid TSRS file list: {e}"))?;
+    String::from_utf8(listing.stdout).map_err(|e| format!("invalid TSRS file list: {e}"))
+}
+
+/// List an already-inspected project's inputs, preserving logical and physical paths.
+pub(super) fn source_files(
+    executable: &Path,
+    root: &Path,
+    project: &Path,
+) -> Result<BTreeSet<PathBuf>, String> {
+    let text = listing(executable, root, project, false)?;
     let physical_root = root.canonicalize().map_err(|e| e.to_string())?;
     let mut files = BTreeSet::new();
     for line in text.lines() {
@@ -216,35 +255,50 @@ fn parse_diagnostics(text: &str, root: &Path) -> Result<Vec<Diagnostic>, String>
 }
 
 fn parse_header(line: &str, root: &Path) -> Option<Diagnostic> {
-    let (file, row, column, body) = if let Some(body) = line.strip_prefix("error TS") {
-        (None, None, None, body)
-    } else {
-        let (location, body) = line.split_once("): error TS")?;
-        let (file, position) = location.rsplit_once('(')?;
-        let (row, column) = position.split_once(',')?;
-        let row = row.parse::<usize>().ok().filter(|row| *row > 0)?;
-        let column = column.parse::<usize>().ok().filter(|column| *column > 0)?;
-        let path = Path::new(file);
-        (
-            Some(path.strip_prefix(root).unwrap_or(path).to_owned()),
-            Some(row),
-            Some(column),
-            body,
-        )
+    let parse = |file, line, column, body: &str| {
+        let (code, message) = body.split_once(": ")?;
+        Some(Diagnostic {
+            file,
+            line,
+            column,
+            code: code.parse().ok()?,
+            message: message.to_owned(),
+        })
     };
-    let (code, message) = body.split_once(": ")?;
-    Some(Diagnostic {
-        file,
-        line: row,
-        column,
-        code: code.parse().ok()?,
-        message: message.to_owned(),
-    })
+    if let Some(body) = line.strip_prefix("error TS") {
+        return parse(None, None, None, body);
+    }
+    line.match_indices("): error TS")
+        .find_map(|(offset, delimiter)| {
+            let location = &line[..offset];
+            let (file, position) = location.rsplit_once('(')?;
+            let (row, column) = position.split_once(',')?;
+            let row = row.parse::<usize>().ok().filter(|row| *row > 0)?;
+            let column = column.parse::<usize>().ok().filter(|column| *column > 0)?;
+            let path = Path::new(file);
+            parse(
+                Some(path.strip_prefix(root).unwrap_or(path).to_owned()),
+                Some(row),
+                Some(column),
+                &line[offset + delimiter.len()..],
+            )
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_header_like_text_inside_paths_and_messages() {
+        let name = "src/a): error TS b.ts";
+        let message = "Cannot find module 'f(1,2): error TS2305: odd'.";
+        let text = format!("{name}(1,2): error TS2307: {message}");
+        let diag = parse_header(&text, Path::new(".")).unwrap();
+        assert_eq!(diag.file.as_deref(), Some(Path::new(name)));
+        assert_eq!(diag.code, 2307);
+        assert_eq!(diag.message, message);
+    }
 
     #[test]
     fn projects_with_references_must_select_their_own_roots() {

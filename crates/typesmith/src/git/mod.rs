@@ -1,6 +1,7 @@
 //! Read merge history and apply verified patches using Git's public plumbing.
 
 mod candidate;
+mod merge_policy;
 pub(super) use candidate::GitMerge;
 
 use std::{
@@ -56,6 +57,15 @@ fn line(cmd: &mut Command) -> Result<String, String> {
         .map_err(|e| format!("non-UTF-8 Git output: {e}"))
 }
 
+fn commit_id(root: &Path, revision: &str) -> Result<String, String> {
+    line(command(root).args([
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &format!("{revision}^{{commit}}"),
+    ]))
+}
+
 fn git_path(bytes: &[u8]) -> Result<&Path, String> {
     #[cfg(unix)]
     {
@@ -109,16 +119,8 @@ pub(super) struct Repository {
 impl Repository {
     pub(super) fn open(directory: &Path, revision: &str) -> Result<Self, String> {
         let root = directory_path(directory, "--show-toplevel")?;
-        let resolve = |rev: &str| {
-            line(command(&root).args([
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{rev}^{{commit}}"),
-            ]))
-        };
-        let head = resolve("HEAD")?;
-        if revision != "HEAD" && resolve(revision)? != head {
+        let head = commit_id(&root, "HEAD")?;
+        if revision != "HEAD" && commit_id(&root, revision)? != head {
             return Err(
                 "check out the requested revision first so TSRS sees its installed project".into(),
             );

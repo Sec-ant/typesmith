@@ -6,12 +6,18 @@ use std::{
     process::{Command, Stdio},
 };
 
-use super::{Repository, checked, command, git_path, line, run, with_input};
+use super::merge_policy::MergePolicy;
+use super::{Repository, checked, command, commit_id, git_path, line, run, with_input};
 
 pub(crate) enum GitMerge {
-    Conflict(Vec<PathBuf>),
+    Conflict {
+        paths: Vec<PathBuf>,
+        messages: Vec<String>,
+    },
     Submodule(PathBuf),
-    Ready { tree: String },
+    Ready {
+        tree: String,
+    },
 }
 
 // The temporary checkout must not inherit the invoking Git hook's index, object
@@ -41,19 +47,26 @@ fn isolated(directory: &Path) -> Command {
 
 // A local/global driver belongs to the caller's installation. Running it in the
 // clone would execute external code; ignoring it could produce a different tree.
-fn check_drivers(mut cmd: Command, revision: &str, paths: &[u8]) -> Result<Vec<u8>, String> {
-    let attrs = with_input(
-        cmd.args([
-            "check-attr",
-            "--source",
-            revision,
-            "--stdin",
-            "-z",
-            "merge",
-            "filter",
-        ]),
-        paths,
-    )?;
+fn check_drivers(
+    mut cmd: Command,
+    revision: &str,
+    paths: &[u8],
+    policy: Option<&MergePolicy>,
+) -> Result<Vec<u8>, String> {
+    cmd.args([
+        "check-attr",
+        "--source",
+        revision,
+        "--stdin",
+        "-z",
+        "filter",
+    ]);
+    // Reading an existing commit never invokes a merge driver. Its checkout
+    // filters still have to reproduce the tracked file contents.
+    if policy.is_some() {
+        cmd.arg("merge");
+    }
+    let attrs = with_input(&mut cmd, paths)?;
     if attrs.is_empty() {
         return Ok(attrs);
     }
@@ -64,6 +77,11 @@ fn check_drivers(mut cmd: Command, revision: &str, paths: &[u8]) -> Result<Vec<u
     while let Some(path) = fields.next() {
         let name = fields.next().ok_or("invalid Git attribute output")?;
         let value = fields.next().ok_or("missing Git attribute value")?;
+        if name == b"merge"
+            && let Some(policy) = policy
+        {
+            policy.check_driver(value)?;
+        }
         if matches!(value, b"unspecified" | b"unset")
             || (name == b"merge" && matches!(value, b"set" | b"text" | b"union" | b"binary"))
         {
@@ -79,23 +97,128 @@ fn check_drivers(mut cmd: Command, revision: &str, paths: &[u8]) -> Result<Vec<u
     Ok(attrs)
 }
 
+fn clone_into(source: &Path, dest: &Path) -> Result<(), String> {
+    run(isolated(source)
+        .args([
+            "clone",
+            "--template=",
+            "--quiet",
+            "--local",
+            "--shared",
+            "--no-checkout",
+            "--no-tags",
+            "--single-branch",
+            "--",
+        ])
+        .arg(source)
+        .arg(dest))?;
+    Ok(())
+}
+
+fn checkout(dest: &Path, commit: &str) -> Result<(), String> {
+    run(isolated(dest).args(["checkout", "--quiet", "--detach", commit, "--"]))?;
+    Ok(())
+}
+
+fn check_driver_config(
+    source: &Path,
+    dest: &Path,
+    revision: &str,
+    paths: &[u8],
+    policy: Option<&MergePolicy>,
+) -> Result<(), String> {
+    let effective = check_drivers(command(source), revision, paths, policy)?;
+    if check_drivers(isolated(dest), revision, paths, policy)? != effective {
+        return Err(
+            "local Git attributes differ from the versioned merge or filter attributes".into(),
+        );
+    }
+    Ok(())
+}
+
+fn conflict(output: &[u8]) -> Result<GitMerge, String> {
+    let mut fields = output.split(|b| *b == 0).skip(1);
+    let mut paths = fields
+        .by_ref()
+        .take_while(|p| !p.is_empty())
+        .map(|p| git_path(p).map(Path::to_owned))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut messages = Vec::new();
+    if paths.is_empty() {
+        // Some directory collisions leave all index entries merged. Git's
+        // structured messages still identify the paths and explain the conflict.
+        while let Some(count) = fields.next().filter(|f| !f.is_empty()) {
+            let count = std::str::from_utf8(count)
+                .map_err(|e| e.to_string())?
+                .parse::<usize>()
+                .map_err(|e| format!("invalid Git conflict path count: {e}"))?;
+            let related = fields
+                .by_ref()
+                .take(count)
+                .map(|p| git_path(p).map(Path::to_owned))
+                .collect::<Result<Vec<_>, _>>()?;
+            let kind = fields.next().ok_or("missing Git conflict kind")?;
+            let message = fields.next().ok_or("missing Git conflict message")?;
+            if kind.starts_with(b"CONFLICT") {
+                paths.extend(related);
+                messages.push(String::from_utf8_lossy(message).trim_end().to_owned());
+            }
+        }
+        paths.sort();
+        paths.dedup();
+    }
+    Ok(GitMerge::Conflict { paths, messages })
+}
+
+enum TreePaths {
+    Files(Vec<u8>),
+    Submodule(PathBuf),
+}
+
+fn tree_paths(dest: &Path, tree: &str) -> Result<TreePaths, String> {
+    let entries = run(isolated(dest).args(["ls-tree", "-r", "-z", tree]))?;
+    let mut paths = Vec::new();
+    for entry in entries.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
+        let separator = entry
+            .iter()
+            .position(|b| *b == b'\t')
+            .ok_or("invalid Git tree entry")?;
+        let path = &entry[separator + 1..];
+        if entry.starts_with(b"160000 commit ") {
+            return Ok(TreePaths::Submodule(git_path(path)?.to_owned()));
+        }
+        paths.extend_from_slice(path);
+        paths.push(0);
+    }
+    Ok(TreePaths::Files(paths))
+}
+
 impl Repository {
+    pub(crate) fn checkout_revision(&self, revision: &str, dest: &Path) -> Result<(), String> {
+        let commit = commit_id(&self.root, revision)?;
+        clone_into(&self.root, dest)?;
+        match tree_paths(dest, &commit)? {
+            TreePaths::Files(paths) => {
+                check_driver_config(&self.root, dest, &commit, &paths, None)?
+            }
+            TreePaths::Submodule(path) => {
+                return Err(format!(
+                    "the donor revision needs an initialized Git submodule at {}",
+                    path.display()
+                ));
+            }
+        }
+        checkout(dest, &commit)
+    }
+
     pub(crate) fn candidate(
         &self,
         ours: &str,
         theirs: &str,
         dest: &Path,
     ) -> Result<GitMerge, String> {
-        let resolve = |name: &str| {
-            line(command(&self.root).args([
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{name}^{{commit}}"),
-            ]))
-        };
-        let left = resolve(ours)?;
-        let right = resolve(theirs)?;
+        let left = commit_id(&self.root, ours)?;
+        let right = commit_id(&self.root, theirs)?;
         let mut paths =
             run(command(&self.root).args(["ls-tree", "-r", "--name-only", "-z", &left]))?;
         paths.extend(run(command(&self.root).args([
@@ -105,90 +228,44 @@ impl Repository {
             "-z",
             &right,
         ]))?);
-        let default_driver = line(command(&self.root).args([
-            "config",
-            "--default",
-            "text",
-            "--get",
-            "merge.default",
-        ]))?;
-        if !matches!(default_driver.as_str(), "text" | "binary" | "union") {
-            return Err(format!(
-                "external default Git merge driver is unsupported: {default_driver}"
-            ));
-        }
-        run(isolated(&self.root)
-            .args([
-                "clone",
-                "--template=",
-                "--quiet",
-                "--local",
-                "--shared",
-                "--no-checkout",
-                "--no-tags",
-                "--single-branch",
-                "--",
-            ])
-            .arg(&self.root)
-            .arg(dest))?;
+        let policy = MergePolicy::read(&self.root)?;
+        clone_into(&self.root, dest)?;
         for revision in [&left, &right] {
-            let effective = check_drivers(command(&self.root), revision, &paths)?;
-            if check_drivers(isolated(dest), revision, &paths)? != effective {
-                return Err(
-                    "local Git attributes differ from the versioned merge or filter attributes"
-                        .into(),
-                );
-            }
+            check_driver_config(&self.root, dest, revision, &paths, Some(&policy))?;
         }
         // A --no-checkout clone has no index or working-tree .gitattributes.
         // A normal merge reads the first parent's merge drivers.
-        let output = isolated(dest)
+        let mut merge = isolated(dest);
+        policy.configure(&mut merge);
+        let output = merge
             .env("GIT_ATTR_SOURCE", &left)
-            .arg("-c")
-            .arg(format!("merge.default={default_driver}"))
             .args([
                 "merge-tree",
                 "--write-tree",
                 "-z",
                 "--name-only",
-                "--no-messages",
+                "--messages",
                 &left,
                 &right,
             ])
             .output()
             .map_err(|error| format!("run git merge-tree: {error}"))?;
         if output.status.code() == Some(1) {
-            let paths = output
-                .stdout
-                .split(|b| *b == 0)
-                .skip(1)
-                .take_while(|p| !p.is_empty())
-                .map(|p| git_path(p).map(Path::to_path_buf))
-                .collect::<Result<Vec<_>, _>>()?;
-            if !paths.is_empty() {
-                return Ok(GitMerge::Conflict(paths));
-            }
+            return conflict(&output.stdout);
         }
         let bytes = checked(output)?;
-        let oid = bytes.strip_suffix(b"\0").unwrap_or(&bytes);
+        let oid = bytes
+            .split(|b| *b == 0)
+            .next()
+            .ok_or("missing merge tree ID")?;
         let tree = std::str::from_utf8(oid)
             .map_err(|error| error.to_string())?
             .to_owned();
-        let entries = run(isolated(dest).args(["ls-tree", "-r", "-z", &tree]))?;
-        let mut merged_paths = Vec::new();
-        for entry in entries.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
-            let separator = entry
-                .iter()
-                .position(|b| *b == b'\t')
-                .ok_or("invalid Git tree entry")?;
-            let path = &entry[separator + 1..];
-            if entry.starts_with(b"160000 commit ") {
-                return Ok(GitMerge::Submodule(git_path(path)?.to_owned()));
-            }
-            merged_paths.extend_from_slice(path);
-            merged_paths.push(0);
-        }
-        check_drivers(isolated(dest), &tree, &merged_paths)?;
+        let merged_paths = match tree_paths(dest, &tree)? {
+            TreePaths::Files(paths) => paths,
+            TreePaths::Submodule(path) => return Ok(GitMerge::Submodule(path)),
+        };
+        check_drivers(isolated(dest), &tree, &merged_paths, None)?;
         let commit = line(isolated(dest).args([
             "-c",
             "user.name=Typesmith",
@@ -203,7 +280,7 @@ impl Repository {
             "-m",
             "TypeScript merge candidate",
         ]))?;
-        run(isolated(dest).args(["checkout", "--quiet", "--detach", &commit, "--"]))?;
+        checkout(dest, &commit)?;
         Ok(GitMerge::Ready { tree })
     }
 

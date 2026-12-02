@@ -1,0 +1,94 @@
+//! Apply source repository merge settings without running installation-specific drivers.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    process::Command,
+};
+
+use super::{checked, command};
+
+pub(super) struct MergePolicy {
+    default: String,
+    options: BTreeMap<String, Option<String>>,
+    overrides: BTreeSet<String>,
+}
+
+impl MergePolicy {
+    pub(super) fn read(root: &Path) -> Result<Self, String> {
+        // Only these scalar settings affect rename detection or normalization.
+        // Git's own parser handles boolean aliases, numeric limits, and precedence
+        // between the diff.* and merge.* settings.
+        let keys = r"^(merge\.(default|renames|renamelimit|directoryrenames|renormalize|(text|binary|union)\.(driver|name|recursive))|diff\.(renames|renamelimit))$";
+        let output = command(root)
+            .args(["config", "--null", "--get-regexp", keys])
+            .output()
+            .map_err(|e| format!("read Git merge configuration: {e}"))?;
+        let mut options = BTreeMap::new();
+        let mut overrides = BTreeSet::new();
+        if output.status.code() != Some(1) {
+            let data = checked(output)?;
+            for field in data.split(|b| *b == 0).filter(|f| !f.is_empty()) {
+                let mut parts = field.splitn(2, |b| *b == b'\n');
+                let key = std::str::from_utf8(parts.next().expect("nonempty config entry"))
+                    .map_err(|e| e.to_string())?;
+                let mut components = key.split('.');
+                if let (Some("merge"), Some(name), Some(_)) =
+                    (components.next(), components.next(), components.next())
+                {
+                    // An override's shell command is never copied or executed.
+                    overrides.insert(name.to_owned());
+                } else {
+                    let value = parts
+                        .next()
+                        .map(std::str::from_utf8)
+                        .transpose()
+                        .map_err(|e| e.to_string())?;
+                    options.insert(key.to_owned(), value.map(str::to_owned));
+                }
+            }
+        }
+        let default = options
+            .get("merge.default")
+            .and_then(Option::as_deref)
+            .unwrap_or("")
+            .to_owned();
+        if !matches!(default.as_str(), "" | "text" | "binary" | "union") {
+            return Err(format!(
+                "external default Git merge driver is unsupported: {default}"
+            ));
+        }
+        Ok(Self {
+            default,
+            options,
+            overrides,
+        })
+    }
+
+    pub(super) fn configure(&self, cmd: &mut Command) {
+        for (key, value) in &self.options {
+            cmd.arg("-c").arg(match value {
+                Some(value) => format!("{key}={value}"),
+                None => key.to_owned(),
+            });
+        }
+    }
+
+    pub(super) fn check_driver(&self, attribute: &[u8]) -> Result<(), String> {
+        // 'merge' and '-merge' select the compiled Git drivers directly. A named
+        // attribute, or an explicitly configured default, consults the registry.
+        let name = match attribute {
+            b"unset" | b"set" => return Ok(()),
+            b"unspecified" => &self.default,
+            b"text" => "text",
+            b"binary" => "binary",
+            b"union" => "union",
+            _ => return Ok(()),
+        };
+        if self.overrides.contains(name) {
+            return Err(format!(
+                "external Git configuration overrides the built-in {name} merge driver"
+            ));
+        }
+        Ok(())
+    }
+}

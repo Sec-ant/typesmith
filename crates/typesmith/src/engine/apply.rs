@@ -71,13 +71,19 @@ fn install<'a>(root: &Path, staged: Staged<'a>) -> Result<Target<'a>, String> {
 }
 
 fn restore(root: &Path, source: Target<'_>) -> Result<(), String> {
-    // An editor may have updated this file since it was installed. Preserve that edit.
-    source.verify(root, &source.edit.candidate)?;
-    source
-        .backup
-        .persist(root.join(source.path))
-        .map_err(|e| format!("restore {}: {e}", source.path.display()))?;
-    Ok(())
+    let retain = |reason: String, backup: TempPath| match backup.keep() {
+        Ok(path) => format!("{reason}. Original content retained at {}", path.display()),
+        Err(error) => format!("{reason}. Could not retain original backup: {error}"),
+    };
+    if let Err(reason) = source.verify(root, &source.edit.candidate) {
+        return Err(retain(reason, source.backup));
+    }
+    source.backup.persist(root.join(source.path)).map_err(|e| {
+        retain(
+            format!("restore {}: {}", source.path.display(), e.error),
+            e.path,
+        )
+    })
 }
 
 fn publish(root: &Path, staged: Vec<Staged<'_>>) -> Result<(), String> {
@@ -170,5 +176,12 @@ mod tests {
         let error = restore(&root, applied).unwrap_err();
         assert!(error.contains("first.ts"));
         assert_eq!(fs::read(root.join("first.ts")).unwrap(), b"another edit");
+        let backup = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| !edits.contains_key(p.strip_prefix(&root).unwrap()))
+            .unwrap();
+        assert!(error.contains(backup.to_str().unwrap()));
+        assert_eq!(fs::read(backup).unwrap(), b"before");
     }
 }

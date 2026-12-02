@@ -154,11 +154,14 @@ impl Command {
                             *write_tree,
                         ))
                     }
-                    MergeOutcome::Conflicted { paths } => {
+                    MergeOutcome::Conflicted { paths, messages } => {
                         if !options.input.json {
                             eprintln!("Git merge conflicts:");
                             for path in paths {
                                 eprintln!("{}", path.display());
+                            }
+                            for message in messages {
+                                eprintln!("{message}");
                             }
                         }
                         Ok(ExitCode::FAILURE)

@@ -125,4 +125,35 @@ fn inconsistent_compiler_options_are_an_operational_failure() {
     let report: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
     assert_eq!(report["status"], "error");
     assert!(report["message"].as_str().unwrap().contains("TS5110"));
+    fs::write(
+        root.join("config.json"),
+        r#"{"extends":"./base.json","files":["app.ts"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("base.json"),
+        r#"{"compilerOptions":{"jsx":"react","jsxFactory":"invalid-name"}}"#,
+    )
+    .unwrap();
+    let result = run(root, Path::new(&checker), true);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8(result.stderr).unwrap().contains("TS5067"));
+
+    fs::write(
+        root.join("base.json"),
+        r#"{"compilerOptions":{"noLib":true,"types":[]}}"#,
+    )
+    .unwrap();
+    let result = run(root, Path::new(&checker), true);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stderr.is_empty());
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == 2318)
+    );
 }
