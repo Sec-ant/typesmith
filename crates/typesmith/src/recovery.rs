@@ -13,7 +13,7 @@ pub(super) struct History<'a> {
     repo: &'a Repository,
     base: String,
     parents: [String; 2],
-    parsed: BTreeMap<(String, PathBuf), Vec<Import>>,
+    parsed: BTreeMap<String, BTreeMap<PathBuf, Vec<Import>>>,
     changes: BTreeMap<(usize, PathBuf, String), Vec<PathBuf>>,
 }
 
@@ -28,19 +28,22 @@ impl<'a> History<'a> {
         }
     }
 
-    fn read(&mut self, revision: &str, path: &Path) -> Result<Vec<Import>, String> {
-        let entry = self.parsed.entry((revision.into(), path.into()));
-        use std::collections::btree_map::Entry;
-        Ok(match entry {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(
-                self.repo
-                    .source(revision, path)?
-                    .map(|text| imports(path, &text))
-                    .unwrap_or_default(),
-            ),
+    fn prefetch(&mut self, revision: &str, paths: &[&Path]) -> Result<(), String> {
+        let cache = self.parsed.entry(revision.to_owned()).or_default();
+        let missing: Vec<_> = paths
+            .iter()
+            .copied()
+            .filter(|path| !cache.contains_key(*path))
+            .collect();
+        let mut sources = self.repo.sources(revision, &missing)?;
+        for path in missing {
+            let parsed = sources
+                .remove(path)
+                .map(|text| imports(path, &text))
+                .unwrap_or_default();
+            cache.insert(path.to_owned(), parsed);
         }
-        .clone())
+        Ok(())
     }
 
     pub(super) fn destination(
@@ -49,29 +52,30 @@ impl<'a> History<'a> {
         broken: &Import,
     ) -> Result<Option<String>, String> {
         let base = self.base.clone();
-        if self.read(&base, path)?.iter().any(|i| i.matches(broken)) {
+        let parents = self.parents.clone();
+        for revision in [&base, &parents[0], &parents[1]] {
+            self.prefetch(revision, &[path])?;
+        }
+        let contains = |rev: &str| {
+            self.parsed[rev][path]
+                .iter()
+                .any(|item| item.matches(broken))
+        };
+        if contains(&base) {
             return Ok(None);
         }
-        let parents = self.parents.clone();
-        let introduced = [
-            self.read(&parents[0], path)?
-                .iter()
-                .any(|i| i.matches(broken)),
-            self.read(&parents[1], path)?
-                .iter()
-                .any(|i| i.matches(broken)),
-        ];
+        let introduced = [contains(&parents[0]), contains(&parents[1])];
         let migrating = match introduced {
             [true, false] => 1,
             [false, true] => 0,
             _ => return Ok(None),
         };
         let directory = path.parent().expect("relative source file");
-        let package = package_root(&self.repo.root, directory);
+        let context = ResolutionScope::new(&self.repo.root, directory);
         let scope = if relative(&broken.module) {
             directory
         } else {
-            &package
+            context.package.as_path()
         };
         let key = (migrating, scope.to_owned(), broken.module.clone());
         let paths = if let Some(paths) = self.changes.get(&key) {
@@ -83,28 +87,38 @@ impl<'a> History<'a> {
             self.changes.insert(key, paths.clone());
             paths
         };
-        let mut destinations = BTreeSet::new();
-        for witness in paths {
-            let Some(dir) = witness.parent() else {
-                continue;
-            };
-            if (relative(&broken.module) && dir != directory)
-                || package_root(&self.repo.root, dir) != package
-                || !matches!(
+        let eligible: Vec<_> = paths
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|witness| {
+                let Some(dir) = witness.parent() else {
+                    return false;
+                };
+                matches!(
                     witness.extension().and_then(|e| e.to_str()),
                     Some("ts" | "tsx" | "mts" | "cts")
-                )
-            {
-                continue;
-            }
-            let before = self.read(&base, &witness)?;
-            let after = self.read(&parents[migrating], &witness)?;
-            let merged = self.read(&self.repo.head, &witness)?;
+                ) && if relative(&broken.module) {
+                    dir == directory
+                } else {
+                    ResolutionScope::new(&self.repo.root, dir) == context
+                }
+            })
+            .collect();
+        let head = self.repo.head.clone();
+        for revision in [&base, &parents[migrating], &head] {
+            self.prefetch(revision, &eligible)?;
+        }
+        let mut destinations = BTreeSet::new();
+        for witness in eligible {
+            let dir = witness.parent().expect("eligible witness has a parent");
+            let before = &self.parsed[&base][witness];
+            let after = &self.parsed[&parents[migrating]][witness];
+            let merged = &self.parsed[&head][witness];
             for old in before
                 .iter()
                 .filter(|i| i.module == broken.module && i.supplies(broken))
             {
-                if after.iter().chain(&merged).any(|i| i.matches(old)) {
+                if after.iter().chain(merged).any(|i| i.matches(old)) {
                     continue;
                 }
                 for new in after
@@ -133,10 +147,29 @@ fn relative(module: &str) -> bool {
     module.starts_with('.')
 }
 
-fn package_root(root: &Path, directory: &Path) -> PathBuf {
-    directory
-        .ancestors()
-        .find(|p| root.join(p).join("package.json").is_file())
-        .unwrap_or(Path::new(""))
-        .to_owned()
+#[derive(PartialEq, Eq)]
+struct ResolutionScope {
+    package: PathBuf,
+    config: Option<PathBuf>,
+    dependency_dirs: Vec<PathBuf>,
+}
+
+impl ResolutionScope {
+    fn new(root: &Path, directory: &Path) -> Self {
+        let nearest_file = |name: &str| {
+            directory
+                .ancestors()
+                .find(|p| root.join(p).join(name).is_file())
+                .map(Path::to_owned)
+        };
+        Self {
+            package: nearest_file("package.json").unwrap_or_default(),
+            config: nearest_file("tsconfig.json"),
+            dependency_dirs: directory
+                .ancestors()
+                .filter(|p| root.join(p).join("node_modules").is_dir())
+                .map(Path::to_owned)
+                .collect(),
+        }
+    }
 }
