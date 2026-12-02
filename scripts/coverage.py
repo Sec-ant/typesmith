@@ -36,9 +36,11 @@ class Merge:
 
 
 def contracts():
-    def api(name, original, changed, client, code, tsc_code=None):
+    def api(name, original, changed, client, code, tsc_code=None, fixed_client=None):
         return Merge(name, {"api.ts": original}, {"api.ts": changed}, {"client.ts": client},
-                     (("client.ts", code),), tsc_errors=(("client.ts", tsc_code),) if tsc_code else None)
+                     (("client.ts", code),),
+                     fix={"client.ts": fixed_client} if fixed_client is not None else {},
+                     tsc_errors=(("client.ts", tsc_code),) if tsc_code else None)
 
     yield api("required field", "export interface Ticket { title: string }",
               "export interface Ticket { title: string; owner: string }",
@@ -71,7 +73,8 @@ export function run(phase: Phase): number {
     }
 }""", 2345)
     yield api("renamed export", "export const read = 1;", "export const collect = 1;",
-              "import {read} from './api';\nexport const item = read;", 2305)
+              "import {read} from './api';\nexport const item = read;", 2305,
+              fixed_client="import {collect} from './api';\nexport const item = collect;")
 
     yield Merge("ambient interfaces", {"base.ts": "export {};"},
                 {"a.ts": "export {}; declare global { interface Hooks { timeout: number } }"},

@@ -8,7 +8,25 @@ typesmith validate -p packages/app/tsconfig.json --json
 typesmith validate -p packages/app --checker ./node_modules/.bin/tsrs
 ```
 
-The default project is `tsconfig.json` in the working directory. The default checker is `tsrs` on `PATH`. Paths supplied with `--project` and `--checker` are relative to the working directory. For a solution with project references, select a package that has its own root files and supply the declarations its imports require. Validation checks the selected package in a single invocation of the type checker. Use your project's build command to generate referenced declarations.
+The default project is `tsconfig.json` in the working directory. The default checker is `tsrs` on `PATH`. Paths supplied with `--project` and `--checker` are relative to the working directory. The default validation mode checks one project's own root files and imports against declarations already on disk.
+
+## Build a project-reference graph
+
+If the project's normal command is `tsc --build tsconfig.tsserver.json`, select the same configuration and enable build mode.
+
+The native builder accepts a directory or an explicit filename ending in lowercase `.json`. JSON with comments is valid inside that file. Single-project validation also accepts explicitly named files such as `settings.jsonc`.
+
+```sh
+typesmith validate --build -p tsconfig.tsserver.json
+typesmith validate --build -p packages/app --json
+typesmith validate --build -p tsconfig.tsserver.json --checker ./node_modules/.bin/tsc
+```
+
+This runs TSRS's native solution builder. It follows nested project references, orders shared dependencies before their dependents, and writes each project's configured JavaScript, declarations, maps and incremental build information. Changes to a dependency's declarations can trigger fresh checks of several consumers. Build outputs may change even when another package reports type errors. Each project's `noCheck` setting applies. A project configured to skip type checking can build successfully with errors that default single-project validation will report.
+
+A solution entry point can contain only `files: []` and `references`. A project that selects neither sources nor referenced projects is a configuration error. Both modes use the following exit codes.
+
+In the reference-graph regression, two packages depend on one shared project. One reference names a directory and the other names a config file. Both official TypeScript 5.9.3 and TSRS passed cold and warm builds. Changing the shared export from a number to a string while retaining its old declaration produced TS2322 in both consumers on the next build. Restoring the numeric export made both builders pass again.
 
 | Exit | Without `--json` | With `--json` |
 | --- | --- | --- |
@@ -18,9 +36,24 @@ The default project is `tsconfig.json` in the working directory. The default che
 
 Each type diagnostic includes the compiler code and full message. File diagnostics also carry a path and one-based line and column. For example, assigning a string to a number produces TS2322 and exit 1. An incompatible NodeNext configuration produces TS5110 and exit 2.
 
-## What the check costs
+### Two production entry points
 
-Healthy projects and ordinary source errors take two TSRS processes. The first expands the actual project configuration, including inherited options and file globs. This catches solution configs with zero roots and rejects compiler trace and CPU profile outputs. The second type-checks the project with emit disabled and a fresh temporary build-info path, preserving existing declaration files and incremental state. If TSRS reports an error without a source location, a program listing checks whether the configuration itself failed. An invalid inherited `jsxFactory` (TS5067) exits 2. A missing global type in a `noLib` project (TS2318) exits 1.
+Two packages in an installed TypeScript monorepo run `tsc --build tsconfig.tsserver.json` in their own build scripts. Their ordinary `tsconfig.json` files select only 9 and 17 root files respectively. Both small projects passed. Each build config inherits workspace settings, uses bundler resolution, custom conditions and composite references, and disables source-of-project-reference redirects.
+
+| Installed checkout and mode | Package A | Package B |
+| --- | ---: | ---: |
+| Single project, build config, macOS: roots / direct references | 213 / 76 | 2,083 / 225 |
+| Single project: diagnostics from workspace tsc, TSRS and Typesmith | 16 each | 331 each |
+| Solution build, second checkout, Linux: roots / direct references / projects in graph | 213 / 76 / 284 | 2,070 / 225 / 344 |
+| Solution build: workspace TypeScript 7.0.2, direct and through Typesmith | 1 each | 0 each |
+| Solution build: TSRS 7.1.0-beta.tsrs8, direct and through Typesmith | 191 each | 211 each |
+| Independent solution build: official TypeScript 7.1.0-beta | 191 | 211 |
+
+The single-project runs used existing declarations and fresh temporary build information. Missing reference outputs (TS6305) accounted for 3 and 108 of their errors respectively. In the solution experiment each command began with the same installed dependencies and existing build outputs, in its own writable overlay on a read-only copy of the checkout. The two environments used different revisions. For each Linux entry point the direct compiler and Typesmith agreed on every diagnostic's file, line, column, code and message. Official TypeScript 7.1.0-beta reproduced every TSRS diagnostic in both graphs. Forcing each native builder to rebuild every project also reproduced its original diagnostic set on both graphs. This isolates the installed 7.0.2 versus 7.1 beta version difference on these entries. TS5088 and TS2883 in declaration generation account for much of that difference. For a gate that needs the same answer as the repository's CI, pass both its actual build config and its pinned compiler.
+
+## What a single-project check costs
+
+In default mode, healthy projects and ordinary source errors take two TSRS processes. The first expands the actual project configuration, including inherited options and file globs. This catches solution configs with zero roots and rejects compiler trace and CPU profile outputs. The second type-checks the project with emit disabled and a fresh temporary build-info path, preserving existing declaration files and incremental state. If TSRS reports an error without a source location, a program listing checks whether the configuration itself failed. An invalid inherited `jsxFactory` (TS5067) exits 2. A missing global type in a `noLib` project (TS2318) exits 1.
 
 The table reports median wall time in milliseconds. Each measurement includes process startup. The benchmark warms each tool once, rotates their order and measures nine fresh processes per tool. All three must agree on success or the expected diagnostic codes for every run. The filesystem cache is warm. Direct compiler runs also disable emit and receive a fresh build-info path. The CLI uses the same TSRS executable measured in the adjacent column.
 

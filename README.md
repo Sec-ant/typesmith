@@ -4,11 +4,14 @@ Typesmith finds TypeScript errors that survive a text-clean Git merge. For examp
 
 ## Run it
 
-Install the Rust CLI from the checkout with `just install` (Rust 1.89+). The Git workflows require Git 2.45+ and local access to the relevant commits and blobs. Install your project's dependencies and build any declarations required by project references. Put TSRS on PATH or pass `--checker ./node_modules/.bin/tsrs`. The replay suite uses `tsrs@7.1.0-beta.tsrs8`, available through npm. [TSRS upstream](https://github.com/oxc-project/tsrs)
+Install the Rust CLI from the checkout with `just install` (Rust 1.89+). The Git workflows require Git 2.45+ and local access to the relevant commits and blobs. Install the project's dependencies. Put TSRS on PATH or pass `--checker ./node_modules/.bin/tsrs`. The replay suite uses `tsrs@7.1.0-beta.tsrs8`, available through npm. [TSRS upstream](https://github.com/oxc-project/tsrs)
 
 ```sh
 # Check a project in the current directory, including outside a Git repository.
 typesmith validate --project packages/editor/tsconfig.json
+
+# Build the project's normal solution entry point and its references.
+typesmith validate --build --project tsconfig.tsserver.json
 
 # Check a proposed merge between HEAD and feature/api without checking it out.
 typesmith merge feature/api --project packages/editor/tsconfig.json
@@ -18,11 +21,12 @@ typesmith repair --project packages/editor/tsconfig.json --diff
 typesmith repair --project packages/editor/tsconfig.json --write
 ```
 
-All commands default to the current directory’s `tsconfig.json`. Select a project whose root files include the affected package. A solution config that only lists references selects no files for a single-project check. Specify `--ours REF` to change the first parent for `merge`. The optional positional ref for `repair` defaults to `HEAD` and must resolve to the checked-out commit.
+All commands default to the current directory’s `tsconfig.json`. For `validate --build`, pass the same config file or directory your project uses with `tsc --build`. To match an existing CI gate, use its pinned compiler as well, for example `typesmith validate --build -p tsconfig.tsserver.json --checker ./node_modules/.bin/tsc`. Two production build graphs produced different diagnostics on TypeScript 7.0.2 and 7.1 beta. A solution config can consist solely of references. For a single-project check, `repair`, or `merge`, select a config whose root files cover the affected package and supply any referenced declarations it needs. Specify `--ours REF` to change the first parent for `merge`. The optional positional ref for `repair` defaults to `HEAD` and must resolve to the checked-out commit.
 
 | Command or mode | Result |
 | --- | --- |
-| `validate` | Exit 0 for a valid project, 1 for compiler diagnostics. |
+| `validate` | Check one project's roots, including in a `noCheck` project. Preserve files and build caches. Exit 0 if valid, 1 for type errors. |
+| `validate --build` | Follow project references with the native incremental builder. Each project's `noCheck` setting applies. Write its configured outputs, including declarations and build info. Exit 0 on success, 1 for type errors. |
 | `repair` or `merge`, default or `--diff` | Print a verified unified diff and exit 0. A clean project prints nothing. An unresolved result exits 1. A merge diff is relative to Git’s candidate tree. |
 | `repair --check` or `merge --check` | Exit 0 when the selected project is clean. A required edit, unresolved types, a Git conflict or incompatible installation inputs exit 1. |
 | `repair --write` | Apply all verified edits to working-tree files and keep the index intact. |
@@ -38,6 +42,8 @@ Use `--json` for a structured outcome on stdout. A rejected candidate can includ
 | --- | --- |
 | TS2307, missing module, or TS2305, missing named export | One parent introduces the stale named import. A peer in the other parent demonstrates one surviving destination under compatible resolution settings. TSRS must resolve the proposed import to the same source or declaration path as the historical peer. The edit changes only the module string. |
 | TS1117, duplicate object-literal key | Both parents contain the key without duplicating it. All merged occurrences use the same supported inert value. Removing later definitions must preserve the first insertion position and value. Spreads, computed members, accessors and effectful expressions require a developer’s decision. |
+| Stale names after a symbol rename | TSRS must reproduce one parent's entire change by renaming a single declaration in the common ancestor. The language server must bind every changed use to the same declaration in the selected project. Overlapping reference projects, uncertain runtime exports and untraceable object properties retain diagnostics. Renaming back must recover the original source bytes. |
+| TS2345, a scalar literal passed to a record parameter | The provider used to extract the same value from either a scalar or a named property. One parent moved that extraction into the parameter and updated a real caller. Typesmith can wrap a new scalar argument when it resolves to that function in the same scope. A competing JavaScript implementation or a package mapping to a different runtime target leaves the call unresolved. |
 
 Typesmith checks the selected project after applying the full edit set in isolation. An ambiguous new import, conflicting property values, a missing required argument or other unsupported diagnostics leave the project unresolved. Typesmith’s evidence covers the configured project and the proposed source edits. Run the project’s runtime tests and any downstream checks required by the change.
 
@@ -47,6 +53,6 @@ The workspace pairs a Rust library with a native CLI, following Locksmith. Cargo
 
 - `just check` runs formatting, Clippy, rustdoc, unit and integration tests, doctests, layer verification and packaging.
 - `just replay` checks Git histories with TSRS and official TypeScript. `just bench` repeats the replay five times.
-- `just coverage` exercises 26 synthetic semantic merges, including module resolution, declaration changes and object literals. The compiler suites install pinned compilers in a temporary directory unless `TSRS_BIN` and `TSC_BIN` are supplied.
+- `just coverage` exercises synthetic semantic merges, including module resolution, declaration changes and object literals. The compiler suites install pinned compilers in a temporary directory unless `TSRS_BIN` and `TSC_BIN` are supplied.
 
 The design records the functional requirements, module dependencies and checks before a write. The evidence reports distinguish complete historical builds, focused reproductions and synthetic controls. [Architecture](docs/design.md) · [Public historical builds](docs/public-history.md) · [Repository sampling](docs/corpus.md) · [Coverage](docs/coverage.md) · [Repair experiments](docs/experiments.md) · [Validation benchmark](docs/validation.md) · [Locksmith correspondence](docs/locksmith-parity.md)
